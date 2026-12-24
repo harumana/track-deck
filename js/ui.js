@@ -1,5 +1,6 @@
 /**
- * DRAMA BOX — 화면 공통 조각.
+ * DRAMA BOX v2 — 화면 공통 조각.
+ * 아이콘 · 토스트(Sonner 스타일 스택) · 시트(카드/확인/입력) · 안전한 주소 검사.
  */
 
 export const $ = (sel, root = document) => root.querySelector(sel);
@@ -12,7 +13,7 @@ export function esc(s) {
 }
 
 export function icon(name, cls = '') {
-  return `<svg class="${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+  return `<svg class="ic ${cls}" aria-hidden="true" focusable="false"><use href="#i-${name}"/></svg>`;
 }
 
 /**
@@ -32,6 +33,27 @@ export function safeUrl(raw) {
   }
   if (s.startsWith('//')) return 'https:' + s;   // 프로토콜 상대 주소
   return s;                                       // 상대 경로
+}
+
+/**
+ * 이미지 주소 전용 — safeUrl에 더해, 잠금화면 커버처럼 필요한 data:image 래스터만 허용한다.
+ * data:image/svg+xml 은 스크립트를 품을 수 있어 막는다.
+ */
+export function safeImgUrl(raw) {
+  if (raw == null) return '';
+  const s = String(raw).trim();
+  if (!s) return '';
+  if (/^data:/i.test(s)) {
+    if (/[\u0000-\u001f\u007f\\]/.test(s)) return '';
+    const m = s.match(/^data:image\/([a-z0-9.+-]+);base64,/i);
+    if (!m) return '';
+    const type = m[1].toLowerCase();
+    if (!['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'].includes(type)) return '';
+    const body = s.slice(m[0].length);
+    if (!body) return '';
+    return body.replace(/[A-Za-z0-9+=\s]/g, '') === '' ? s : '';
+  }
+  return safeUrl(s);
 }
 
 export function fmtTime(sec) {
@@ -54,6 +76,22 @@ export function fmtClock(ms) {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 }
 
+export function fmtBytes(n) {
+  const b = Number(n) || 0;
+  if (b < 1024) return `${b}B`;
+  if (b < 1024 * 1024) return `${Math.round(b / 1024)}KB`;
+  if (b < 1024 * 1024 * 1024) return `${(b / 1024 / 1024).toFixed(1)}MB`;
+  return `${(b / 1024 / 1024 / 1024).toFixed(2)}GB`;
+}
+
+export function timeAgo(ts) {
+  const diff = Date.now() - ts;
+  if (diff < 60_000) return '방금';
+  if (diff < 3600_000) return `${Math.floor(diff / 60_000)}분 전`;
+  if (diff < 86400_000) return `${Math.floor(diff / 3600_000)}시간 전`;
+  return `${Math.floor(diff / 86400_000)}일 전`;
+}
+
 export const collator = new Intl.Collator('ko', { numeric: true, sensitivity: 'base' });
 export const nat = (a, b) => collator.compare(a || '', b || '');
 
@@ -72,16 +110,16 @@ export function initialOf(name) {
 }
 
 const GRADS = [
-  ['#7f9cff', '#a78bfa'],
-  ['#f5b26b', '#f472b6'],
-  ['#5ecfb1', '#4f8ef7'],
-  ['#f2c14e', '#ef7a5f'],
-  ['#9d7bff', '#f472b6'],
-  ['#5ba8f5', '#7bd5c0'],
-  ['#e08a5f', '#c56cf0'],
-  ['#3d9be9', '#8b5cf6'],
-  ['#84cc16', '#22b8cf'],
-  ['#f43f5e', '#fb923c'],
+  ['#F59E7B', '#E0567A'],
+  ['#A78BFA', '#5B6CF0'],
+  ['#FB7185', '#9F1239'],
+  ['#5EEAD4', '#0EA5E9'],
+  ['#FBBF24', '#F97316'],
+  ['#60A5FA', '#4C1D95'],
+  ['#86EFAC', '#0D9488'],
+  ['#F0ABFC', '#7C3AED'],
+  ['#FDBA74', '#DC2626'],
+  ['#93C5FD', '#1D4ED8'],
 ];
 
 export function gradientFor(key) {
@@ -91,22 +129,42 @@ export function gradientFor(key) {
   return GRADS[h % GRADS.length];
 }
 
-/* ---------- toast ---------- */
-let toastTimer = 0;
-export function toast(msg, { error = false, ms = 2400 } = {}) {
-  const el = document.getElementById('toast');
-  if (!el) return;
-  el.textContent = msg;
-  el.className = 'toast show' + (error ? ' err' : '');
-  el.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    el.className = 'toast' + (error ? ' err' : '');
-    setTimeout(() => { el.hidden = true; }, 250);
-  }, ms);
+/* ---------- 토스트 (Sonner 스타일 스택) ---------- */
+const TOAST_ICON = { ok: 'check', error: 'alert', info: 'info', loading: 'refresh' };
+export function toast(msg, { error = false, ms = 2600, action = null } = {}) {
+  const host = document.getElementById('toasts');
+  if (!host) return () => {};
+  while (host.children.length >= 3) host.firstElementChild.remove();
+  const el = document.createElement('div');
+  el.className = 'toast' + (error ? ' is-error' : '');
+  el.setAttribute('role', error ? 'alert' : 'status');
+  el.innerHTML = `<span class="toast-ic">${icon(error ? 'alert' : 'check')}</span><span class="toast-msg"></span>`;
+  el.querySelector('.toast-msg').textContent = msg;
+  if (action && action.label) {
+    const b = document.createElement('button');
+    b.className = 'toast-act';
+    b.type = 'button';
+    b.textContent = action.label;
+    b.onclick = () => { try { action.fn?.(); } catch {} dismiss(); };
+    el.appendChild(b);
+  }
+  host.appendChild(el);
+  requestAnimationFrame(() => el.classList.add('in'));
+  let timer = 0;
+  const dismiss = () => {
+    clearTimeout(timer);
+    if (!el.isConnected) return;
+    el.classList.remove('in');
+    el.classList.add('out');
+    setTimeout(() => el.remove(), 260);
+  };
+  timer = setTimeout(dismiss, ms);
+  el.addEventListener('pointerenter', () => clearTimeout(timer));
+  el.addEventListener('pointerleave', () => { timer = setTimeout(dismiss, 1200); });
+  return dismiss;
 }
 
-/* ---------- sheet ---------- */
+/* ---------- 시트 (작은 대화 상자) ---------- */
 const layer = () => document.getElementById('modalLayer');
 const sheetEl = () => document.getElementById('sheet');
 let sheetStack = 0;
@@ -122,6 +180,7 @@ export function closeSheet() {
   const l = layer();
   if (!l) return;
   l.hidden = true;
+  l.classList.remove('open');
   const s = sheetEl();
   if (s) {
     s.innerHTML = '';
@@ -173,13 +232,14 @@ export function openSheet({ title = '', desc = '', body = '', foot = '', onMount
   if (!s.hasAttribute('tabindex')) s.tabIndex = -1;
   l.hidden = false;
   sheetStack += 1;
+  requestAnimationFrame(() => l.classList.add('open'));
   const scrim = document.getElementById('modalScrim');
   if (scrim) scrim.onclick = dismissible ? closeSheet : null;
   window.addEventListener('keydown', onKey);
   if (onMount) onMount(s);
   // 시트 안으로 포커스를 옮긴다 — 스크린리더·키보드가 배경에 남지 않게
   const target = s.querySelector('[autofocus]') || focusables(s)[0] || s;
-  setTimeout(() => { try { target.focus({ preventScroll: true }); } catch {} }, 30);
+  setTimeout(() => { try { target.focus({ preventScroll: true }); } catch {} }, 60);
   return { close: closeSheet, el: s };
 }
 
@@ -219,7 +279,7 @@ export function promptSheet({ title, desc = '', label = '', value = '', placehol
       foot: `<button class="btn ghost" data-x="cancel">취소</button><button class="btn primary" data-x="ok">${esc(ok)}</button>`,
     });
     const field = el.querySelector('#promptInput');
-    setTimeout(() => field && field.focus(), 60);
+    setTimeout(() => field && field.focus(), 80);
     el.querySelector('[data-x="cancel"]').onclick = () => finish(null);
     el.querySelector('[data-x="ok"]').onclick = () => finish(field.value.trim());
     const scrim = document.getElementById('modalScrim');
@@ -231,7 +291,7 @@ export function setBusy(button, busy, text) {
   if (!button) return;
   if (busy) {
     button.dataset.prev = button.innerHTML;
-    button.innerHTML = `<svg class="spin"><use href="#i-refresh"/></svg>${text || '처리 중…'}`;
+    button.innerHTML = `<svg class="ic spin"><use href="#i-refresh"/></svg>${esc(text || '처리 중…')}`;
     button.disabled = true;
   } else {
     if (button.dataset.prev) button.innerHTML = button.dataset.prev;

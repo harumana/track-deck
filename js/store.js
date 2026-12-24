@@ -7,11 +7,12 @@
 export const KEY = 'dramabox.v1';
 
 export const DEFAULTS = () => ({
-  version: 1,
+  version: 2,
   settings: {
     theme: 'system',      // system | light | dark
     skipSec: 15,          // 10 | 15 | 30 | 60
     artHidden: false,     // 일코용 — 앨범아트 숨김
+    viewMode: 'flow',     // flow(커버플로우) | grid(표지벽)
   },
   sources: [],
   works: {},
@@ -42,6 +43,7 @@ function cleanSettings(raw) {
   const skip = Number(raw.skipSec);
   if (SKIP_SECS.includes(skip)) out.skipSec = skip;
   if (typeof raw.artHidden === 'boolean') out.artHidden = raw.artHidden;
+  if (raw.viewMode === 'flow' || raw.viewMode === 'grid') out.viewMode = raw.viewMode;
   return out;
 }
 
@@ -50,7 +52,7 @@ function cleanSource(raw) {
   const id = asString(raw.id, 80);
   const folderId = asString(raw.folderId, 300);
   if (!id || !DRIVE_ID.test(folderId)) return null;
-  const kind = raw.kind === 'public' ? 'public' : 'oauth';
+  const kind = raw.kind === 'public' ? 'public' : (raw.kind === 'sample' ? 'sample' : 'oauth');
   return {
     id,
     label: asString(raw.label, 120) || (kind === 'public' ? '공개 폴더' : '내 드라이브'),
@@ -129,7 +131,9 @@ function cleanSegment(raw) {
     trackId,
     a,
     b,
-    memo: asString(raw.memo, 2000),
+    quote: asString(raw.quote, 2000),      // 대사 인용 (왼쪽 2.5px 선)
+    memo: asString(raw.memo, 2000),        // 내 메모 (굵은 본문)
+    isPrivate: raw.isPrivate !== false,    // 이 기기에만 저장 — 나만 보기
     at: asNumber(raw.at, 0),
   };
 }
@@ -144,7 +148,8 @@ export function uid(prefix = 's') {
 export const now = () => Date.now();
 
 export class Store {
-  constructor() {
+  constructor(key = KEY) {
+    this.key = key;
     this.data = this._read();
     /** 저장 실패를 화면에 알리는 콜백 — app.js가 연결한다 */
     this.onSaveError = null;
@@ -153,7 +158,7 @@ export class Store {
 
   _read() {
     let raw = null;
-    try { raw = localStorage.getItem(KEY); } catch {}
+    try { raw = localStorage.getItem(this.key); } catch {}
     const base = DEFAULTS();
     if (!raw) return base;
     let parsed = null;
@@ -177,7 +182,7 @@ export class Store {
   /** 저장 — 실패하면 false를 돌려주고, 연결된 onSaveError로 화면에 알린다 */
   save() {
     try {
-      localStorage.setItem(KEY, JSON.stringify(this.data));
+      localStorage.setItem(this.key, JSON.stringify(this.data));
       return true;
     } catch (e) {
       this._notifySaveError(e);
@@ -311,7 +316,7 @@ export class Store {
     return this.segments().filter((g) => g.workId === workId);
   }
   addSegment(seg) {
-    const item = Object.assign({ id: uid('seg'), at: now(), memo: '', b: null }, seg);
+    const item = Object.assign({ id: uid('seg'), at: now(), quote: '', memo: '', b: null, isPrivate: true }, seg);
     this.data.segments.push(item);
     this.save();
     return item;
@@ -406,7 +411,7 @@ export class Store {
       this.data.recent.sort((a, b) => (b.at || 0) - (a.at || 0));
     } else {
       this.data = Object.assign(DEFAULTS(), {
-        version: 1,
+        version: 2,
         settings: incoming.settings,
         sources: incoming.sources,
         works: incoming.works,
@@ -431,6 +436,6 @@ export class Store {
   }
 
   usageBytes() {
-    try { return new Blob([localStorage.getItem(KEY) || '']).size; } catch { return 0; }
+    try { return new Blob([localStorage.getItem(this.key) || '']).size; } catch { return 0; }
   }
 }

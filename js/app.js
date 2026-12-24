@@ -1,6 +1,7 @@
 /**
- * DRAMA BOX — 앱 화면.
- * 보관함 · 북마크 · 재생목록 · 드라이브 네 탭 + 전체 재생 화면 + 미니 플레이어.
+ * DRAMA BOX v2.0 — 앱 화면.
+ * 보관함(커버플로우·표지벽) · 북마크 · 재생목록 · 설정 네 탭
+ * + 바텀시트 플레이어 · 작품 상세 페이지 시트 · cmdk 스타일 빠른 검색 · Sonner 스타일 토스트.
  */
 
 import { Store } from './store.js';
@@ -9,57 +10,92 @@ import {
   isAudio, isFolder, isImage, extractFolderId, DEFAULT_CLIENT_ID,
 } from './drive.js';
 import { Player } from './player.js';
+import * as Cache from './cache.js';
+import {
+  SAMPLE_SOURCE, SAMPLE_WORKS, SAMPLE_SEGMENTS, SAMPLE_POSITIONS, SAMPLE_RECENT, sampleAudioUrl,
+} from './sample.js';
 import * as U from './ui.js';
 
 const {
-  $, $$, esc, icon, fmtTime, fmtStamp, fmtClock, nat, prettyName, initialOf,
-  gradientFor, toast, openSheet, closeSheet, confirmSheet, setBusy, download, pickFile, safeUrl,
+  $, $$, esc, icon, fmtTime, fmtStamp, fmtClock, fmtBytes, timeAgo, nat, prettyName, initialOf,
+  gradientFor, toast, openSheet, closeSheet, confirmSheet, promptSheet, setBusy, download, pickFile,
+  safeUrl, safeImgUrl,
 } = U;
 
-const APP_VERSION = '1.0.3';
+const APP_VERSION = '2.0.0';
+const SAMPLE_KEY = 'dramabox.v1.sample';
+const SPEEDS = [0.75, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0];
+const TABS = ['library', 'bookmarks', 'queue', 'settings'];
+const TITLES = { library: '보관함', bookmarks: '북마크', queue: '재생목록', settings: '설정' };
 
-const store = new Store();
-const drive = new DriveHub(store);
-const playerEl = $('#player');
+const realStore = new Store();
+const drive = new DriveHub(realStore);
+
+let sampleStore = null;
+let sampleMode = false;
+let store = realStore;          // 지금 화면이 읽는 저장소 (샘플 미리보기 중이면 sampleStore)
 
 let player = null;
 let view = 'library';
 let workOpen = null;
 let filterSource = 'all';
-let query = '';
+let flowItems = [];
+let flowIndex = 0;
+let flowDrag = null;
 const bmOpen = new Set();
 let bmSeeded = false;
-let scanning = new Set();
+const scanning = new Set();
 const workPromises = new Map();
 let seeking = false;
 let closingUI = false;
+let lastPaint = 0;
+let saveTimer = 0;
+
+/* 빠른 검색 상태 */
+let cmdOpen = false;
+let cmdQuery = '';
+let cmdSel = 0;
+let cmdItems = [];
 
 /* =========================================================
-   초기화
+   작은 도우미
    ========================================================= */
-function boot() {
-  // 저장에 실패하면(용량 초과·사생활 보호 모드 등) 조용히 넘어가지 않고 알린다
-  store.onSaveError = () => toast('기록을 저장하지 못했어요. 저장 공간을 확인해 주세요.', { error: true, ms: 4000 });
-  applyTheme();
-  document.documentElement.classList.toggle('no-art', !!store.settings.artHidden);
-  document.body.classList.toggle('no-art', !!store.settings.artHidden);
-  setupPlayer();
-  bindGlobal();
-  setView('library');
-  registerSW();
-  drive.restoreTokens().then(() => { if (store.sources.length) renderView({ refresh: true }); });
-  handleQuery();
-  setTimeout(autoSync, 500);
+const saveErrorToast = () => toast('기록을 저장하지 못했어요. 저장 공간을 확인해 주세요.', { error: true, ms: 4000 });
+
+function gradient(work) {
+  if (work && Array.isArray(work.grad) && work.grad.length === 2) return work.grad;
+  return gradientFor(work?.name || '');
+}
+
+function settings() { return realStore.settings; }
+function settingsSkip() { return Number(settings().skipSec) || 15; }
+
+function setSetting(key, value) {
+  realStore.setSetting(key, value);
 }
 
 function applyTheme() {
-  const theme = store.settings.theme || 'system';
-  document.documentElement.dataset.theme = theme;
+  const theme = settings().theme || 'system';
   const dark = theme === 'dark' || (theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  document.documentElement.dataset.themePref = theme;
   const meta = $('#themeColor');
-  if (meta) meta.setAttribute('content', dark ? '#12141c' : '#f6f7fb');
+  if (meta) meta.setAttribute('content', dark ? '#08090d' : '#f4f5f8');
 }
-matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', applyTheme);
+matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', () => { applyTheme(); });
+
+function applyArt() {
+  const hidden = !!settings().artHidden;
+  document.documentElement.classList.toggle('no-art', hidden);
+  document.body.classList.toggle('no-art', hidden);
+}
+
+function saveSoon() {
+  clearTimeout(saveTimer);
+  const target = store;
+  saveTimer = setTimeout(() => { try { target.save(); } catch {} }, 800);
+}
+window.addEventListener('pagehide', () => { try { store.save(); realStore.save(); } catch {} });
 
 async function registerSW() {
   if (!('serviceWorker' in navigator)) return;
@@ -71,17 +107,74 @@ async function registerSW() {
   } catch (e) { console.warn('sw', e); }
 }
 
-let saveTimer = 0;
-function saveSoon() {
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => store.save(), 900);
+/* =========================================================
+   샘플 미리보기 저장소
+   ========================================================= */
+function loadSampleStore() {
+  if (sampleStore) return sampleStore;
+  const s = new Store(SAMPLE_KEY);
+  s.onSaveError = saveErrorToast;
+  if (!s.sources.length || !s.works.length) {
+    s.reset();
+    s.data.sources = [Object.assign({}, SAMPLE_SOURCE)];
+    const now = Date.now();
+    for (const w of SAMPLE_WORKS) {
+      s.data.works[w.id] = {
+        id: w.id, sourceId: SAMPLE_SOURCE.id, name: w.name, folderId: w.id, order: w.order,
+        coverId: null, grad: w.grad.slice(), tracks: w.tracks.map((t) => Object.assign({}, t)),
+        scannedAt: now - 1000 * 60 * 60 * 24 * 3, folderCount: 0,
+      };
+    }
+    s.data.positions = JSON.parse(JSON.stringify(SAMPLE_POSITIONS));
+    s.data.recent = JSON.parse(JSON.stringify(SAMPLE_RECENT));
+    s.data.segments = SAMPLE_SEGMENTS.map((g) => Object.assign({}, g));
+    s.save();
+  }
+  sampleStore = s;
+  return s;
 }
-window.addEventListener('pagehide', () => { try { store.save(); } catch {} });
+
+function enableSample() {
+  loadSampleStore();
+  if (player) player.clearQueue();
+  store = sampleStore;
+  sampleMode = true;
+  flowIndex = 0; bmSeeded = false; bmOpen.clear(); filterSource = 'all';
+  if (view !== 'library') setView('library'); else renderView({ refresh: true });
+  toast('샘플 미리보기를 켰어요. 실제 작품은 드라이브를 연결하면 보여요.');
+}
+
+function disableSample() {
+  if (player) player.clearQueue();
+  sampleMode = false;
+  store = realStore;
+  flowIndex = 0; bmSeeded = false; bmOpen.clear(); filterSource = 'all';
+  if (view !== 'library') setView('library'); else renderView({ refresh: true });
+  updateMini();
+  toast('샘플 미리보기를 껐어요');
+}
+
+/* =========================================================
+   부팅
+   ========================================================= */
+function boot() {
+  realStore.onSaveError = saveErrorToast;
+  applyTheme();
+  applyArt();
+  setupPlayer();
+  bindGlobal();
+  renderView();
+  registerSW();
+  drive.restoreTokens().then(() => { if (realStore.sources.length) scheduleRefresh(); });
+  setTimeout(autoSync, 500);
+  handleQuery();
+}
 
 function autoSync() {
   const SIX_H = 6 * 3600 * 1000;
-  for (const source of store.sources) {
-    const works = store.worksOf(source.id);
+  for (const source of realStore.sources) {
+    if (source.kind === 'sample') continue;
+    const works = realStore.worksOf(source.id);
     if (!works.length || Date.now() - (source.lastSync || 0) > SIX_H) {
       scanSource(source).catch(() => {});
     } else {
@@ -91,13 +184,11 @@ function autoSync() {
 }
 
 /* =========================================================
-   라우팅
+   라우팅 · 상단바
    ========================================================= */
-const TABS = ['library', 'bookmarks', 'queue', 'drive'];
-
 function setView(next) {
   if (!TABS.includes(next)) next = 'library';
-  if (workOpen) closeWorkScreen();
+  if (workOpen) closeWorkScreen(false, { instant: true });
   view = next;
   $$('.view').forEach((el) => { el.hidden = el.dataset.view !== next; });
   $$('.tab').forEach((b) => {
@@ -105,28 +196,18 @@ function setView(next) {
     b.classList.toggle('on', on);
     b.setAttribute('aria-selected', String(on));
   });
-  $('#main').scrollTop = 0;
+  window.scrollTo(0, 0);
   renderView();
 }
 
 function renderView({ refresh = false } = {}) {
-  const scroller = $('#main');
-  const top = scroller.scrollTop;
-  const active = document.activeElement;
-  const focusId = active && active.id;
-  const caret = active && active.selectionStart;
+  const top = window.scrollY;
   renderTopbar();
   if (view === 'library') renderLibrary();
   else if (view === 'bookmarks') renderBookmarks();
   else if (view === 'queue') renderQueue();
-  else if (view === 'drive') renderDrive();
-  if (refresh) {
-    scroller.scrollTop = top;
-    if (focusId === 'q') {
-      const q = $('#q');
-      if (q) { q.focus({ preventScroll: true }); try { q.setSelectionRange(caret, caret); } catch {} }
-    }
-  }
+  else if (view === 'settings') renderSettings();
+  if (refresh) window.scrollTo(0, top);
   updateMini();
 }
 
@@ -134,138 +215,66 @@ let refreshTimer = 0;
 function scheduleRefresh() {
   clearTimeout(refreshTimer);
   refreshTimer = setTimeout(() => {
-    if (workOpen) renderWorkScreen(true);
-    else renderView({ refresh: true });
-  }, 400);
+    renderView({ refresh: true });
+    if (workOpen) renderWorkPage(true);
+  }, 380);
 }
 
 function renderTopbar() {
-  const counts = {
-    library: () => {
-      const n = store.works.length;
-      const s = store.sources.length;
-      return s ? `작품 ${n} · 드라이브 ${s}` : '오디오 드라마 보관함';
-    },
-    bookmarks: () => `${store.data.segments.length}개 구간`,
-    queue: () => (player && player.current ? '재생 중' : '대기열이 비어 있어요'),
-    drive: () => `${store.sources.length}개 연결`,
-  };
-  const titles = { library: '보관함', bookmarks: '북마크', queue: '재생목록', drive: '드라이브' };
-  const busy = view === 'library' && scanning.size > 0;
-  $('#topbar').innerHTML = `
-    <div>
-      <p class="kicker">DRAMA BOX</p>
-      <h1>${titles[view]}</h1>
-      <p class="sub">${counts[view]()}</p>
+  const el = $('#topbar');
+  let actions = '';
+  if (view === 'library') {
+    const mode = settings().viewMode === 'grid' ? 'grid' : 'flow';
+    actions = `
+      <button class="glass-btn" type="button" data-act="search" aria-label="빠른 검색">${icon('search')}</button>
+      <div class="seg-toggle" role="group" aria-label="보관함 보기 방식">
+        <button type="button" data-act="viewmode" data-mode="flow" class="${mode === 'flow' ? 'on' : ''}" aria-label="커버플로우 보기" aria-pressed="${mode === 'flow'}">${icon('flow')}</button>
+        <button type="button" data-act="viewmode" data-mode="grid" class="${mode === 'grid' ? 'on' : ''}" aria-label="표지벽 보기" aria-pressed="${mode === 'grid'}">${icon('grid')}</button>
+      </div>`;
+  } else if (view !== 'settings') {
+    actions = `<button class="glass-btn" type="button" data-act="search" aria-label="빠른 검색">${icon('search')}</button>`;
+  }
+
+  const nWorks = store.works.length;
+  let sub = '';
+  if (view === 'library') {
+    if (sampleMode) sub = `샘플 작품 ${nWorks}개 · 미리보기`;
+    else if (scanning.size && !nWorks) sub = '드라이브에서 작품을 읽는 중…';
+    else if (realStore.sources.length) sub = `작품 ${nWorks} · 드라이브 ${realStore.sources.length}${scanning.size ? ' · 읽는 중…' : ''}`;
+    else sub = '오디오 드라마 보관함';
+  } else if (view === 'bookmarks') {
+    const segs = store.segments();
+    const w = new Set(segs.map((g) => g.workId)).size;
+    sub = segs.length ? `구간 ${segs.length}개 · 작품 ${w}개` : '좋아하는 대사와 구간을 모아 둬요';
+  } else if (view === 'queue') {
+    const cur = player?.current;
+    if (cur) sub = `${cur.work.name} · 재생목록 ${player.queue.length}개`;
+    else if (player && player.queue.length) sub = `대기열 ${player.queue.length}개 · 재생 전`;
+    else sub = '대기열이 비어 있어요';
+  } else {
+    sub = `DRAMA BOX ${APP_VERSION}`;
+  }
+
+  el.innerHTML = `
+    <div class="topbar-row">
+      <span class="brand"><span class="brand-mark">${icon('wave')}</span>DRAMA BOX</span>
+      <div class="topbar-actions">${actions}</div>
     </div>
-    <div class="topbar-actions">
-      <button class="icon-btn" data-act="settings" aria-label="설정">${icon('settings')}</button>
-    </div>`;
-  void busy;
+    <h1 class="big-title">${TITLES[view]}</h1>
+    <p class="top-sub">${esc(sub)}</p>`;
 }
 
 /* =========================================================
    보관함
    ========================================================= */
+function activeWorks() {
+  return store.works.slice().sort((a, b) => (a.order || 0) - (b.order || 0) || nat(a.name, b.name));
+}
+
 function filteredWorks() {
-  let list = store.works;
+  let list = activeWorks();
   if (filterSource !== 'all') list = list.filter((w) => w.sourceId === filterSource);
-  const q = query.trim().toLowerCase();
-  if (q) {
-    list = list.filter((w) => String(w.name || '').toLowerCase().includes(q)
-      || (w.tracks || []).some((t) => String(t.name || '').toLowerCase().includes(q)));
-  }
-  return list.sort((a, b) => (a.order || 0) - (b.order || 0) || nat(a.name, b.name));
-}
-
-function renderLibrary() {
-  const el = $('#view-library');
-  if (filterSource !== 'all' && !store.source(filterSource)) filterSource = 'all';
-  if (!store.sources.length) {
-    el.innerHTML = `
-      <div class="empty centered">
-        <div class="emoji">${icon('headphone')}</div>
-        <h3>아직 드라이브가 없어요</h3>
-        <p>오디오 드라마가 담긴 구글 드라이브 폴더를<br>연결하면 여기에 작품이 쌓여요.<br>계정 로그인 없이 공개 폴더도 돼요.</p>
-        <button class="btn primary" data-act="go-drive">${icon('drive')} 드라이브 연결하기</button>
-      </div>`;
-    return;
-  }
-
-  const recent = recentItems();
-  const chips = [
-    `<button class="chip ${filterSource === 'all' ? 'on' : ''}" data-act="filter" data-id="all"><span>전체</span><span class="n">${store.works.length}</span></button>`,
-    ...store.sources.map((s) => `<button class="chip ${filterSource === s.id ? 'on' : ''}" data-act="filter" data-id="${s.id}"><span>${esc(s.label)}</span><span class="n">${store.worksOf(s.id).length}</span></button>`),
-  ].join('');
-
-  el.innerHTML = `
-    ${recent.length ? `
-      <div class="section-head"><h2>재생 중인 작품</h2><span class="count">이어 듣기</span></div>
-      <div class="recent-rail">${recent.map(recentCard).join('')}</div>` : ''}
-    <div class="searchbar">
-      ${icon('search')}
-      <input id="q" type="search" placeholder="작품·트랙 검색" autocomplete="off" enterkeyhint="search" value="${esc(query)}" />
-      ${query ? `<button class="clear" data-act="clear-q" aria-label="검색어 지우기">${icon('close')}</button>` : ''}
-    </div>
-    <div class="chips">${chips}</div>
-    ${scanning.size ? '<div class="loading-line"><i></i></div>' : ''}
-    <div class="section-head"><h2>소장 작품</h2><span class="count" id="libCount"></span></div>
-    <div class="worklist" id="libList"></div>`;
-  renderWorkList();
-}
-
-function recentCard({ work, track }) {
-  const pos = store.position(track.id);
-  const dur = track.duration || pos?.d || 0;
-  const pct = dur ? Math.min(100, Math.round((pos?.t || 0) / dur * 100)) : 0;
-  return `
-    <button class="recent-card" data-act="resume" data-wid="${work.id}" data-tid="${track.id}">
-      ${coverHTML(work)}
-      <div class="rc-track">${esc(track.name)}</div>
-      <div class="rc-work">${esc(work.name)}</div>
-      <div class="rc-bar"><i style="width:${pct}%"></i></div>
-      <div class="rc-time">${fmtTime(pos?.t || 0)}${dur ? ' / ' + fmtTime(dur) : ''}</div>
-    </button>`;
-}
-
-function renderWorkList() {
-  const box = $('#libList');
-  if (!box) return;
-  const list = filteredWorks();
-  const count = $('#libCount');
-  if (count) count.textContent = list.length ? `${list.length}개` : '';
-  if (!list.length) {
-    box.innerHTML = `
-      <div class="empty" style="padding-top:26px">
-        <div class="emoji">${icon('search')}</div>
-        <h3>${query ? '검색 결과가 없어요' : '작품이 아직 없어요'}</h3>
-        <p>${query ? '다른 이름으로 찾아보세요.' : '드라이브 폴더 안의 작품 폴더를 읽어 오는 중이거나, 폴더가 비어 있어요.'}</p>
-      </div>`;
-    return;
-  }
-  box.innerHTML = list.map(workRow).join('');
-  wireImgFallbacks(box);
-}
-
-function workRow(work) {
-  const source = store.source(work.sourceId);
-  const n = (work.tracks || []).length;
-  const pct = Math.round(store.workProgress(work) * 100);
-  const scanningWork = !work.scannedAt;
-  return `
-    <button class="workitem" data-act="open-work" data-id="${work.id}">
-      ${coverHTML(work)}
-      <span class="wi-main">
-        <span class="wi-title">${esc(work.name)}</span>
-        <span class="wi-meta">
-          ${source ? `<span class="src-tag"><span class="d"></span>${esc(source.label)}</span>` : ''}
-          <span>${scanningWork ? '트랙 확인 중…' : n ? `트랙 ${n}` : '트랙 없음'}</span>
-          ${pct > 0 ? `<span class="wi-pct">${pct}%</span>` : ''}
-        </span>
-        ${pct > 0 ? `<span class="wi-progress"><i style="width:${pct}%"></i></span>` : ''}
-      </span>
-      <span class="chev r">${icon('chev-left')}</span>
-    </button>`;
+  return list;
 }
 
 function recentItems() {
@@ -280,22 +289,40 @@ function recentItems() {
   return out;
 }
 
-/* ---------- cover ---------- */
+function recentWorks(n = 6) {
+  const out = [];
+  for (const r of recentItems()) {
+    if (!out.some((w) => w.id === r.work.id)) out.push(r.work);
+    if (out.length >= n) break;
+  }
+  return out;
+}
+
+function carouselItems() {
+  const all = filteredWorks();
+  const map = new Map(all.map((w) => [w.id, w]));
+  const out = [];
+  for (const r of store.data.recent) {
+    const w = map.get(r.workId);
+    if (w && !out.some((x) => x.id === w.id)) out.push(w);
+    if (out.length >= 8) break;
+  }
+  for (const w of all) if (!out.some((x) => x.id === w.id)) out.push(w);
+  return out;
+}
+
 function coverSrc(work) {
   if (!work || !work.coverId) return '';
   const source = store.source(work.sourceId);
-  if (!source) return '';
-  try { return safeUrl(drive.imageUrl(source, work.coverId)); } catch { return ''; }
+  if (!source || source.kind === 'sample') return '';
+  try { return safeImgUrl(drive.imageUrl(source, work.coverId)); } catch { return ''; }
 }
 
 function coverHTML(work, extra = '') {
-  const [c1, c2] = gradientFor(work?.name || '');
+  const [c1, c2] = gradient(work);
   const src = coverSrc(work);
-  const show = src && !store.settings.artHidden;
-  return `<span class="cover ${extra}" style="--c1:${c1};--c2:${c2}">
-    ${show ? `<img src="${esc(src)}" alt="" loading="lazy" decoding="async" />` : ''}
-    <span class="initial">${esc(initialOf(work?.name))}</span>
-  </span>`;
+  const show = src && !settings().artHidden;
+  return `<span class="cover ${extra}" style="--c1:${c1};--c2:${c2}"><span class="initial">${esc(initialOf(work?.name))}</span>${show ? `<img src="${esc(src)}" alt="" loading="lazy" decoding="async" />` : ''}</span>`;
 }
 
 function wireImgFallbacks(root) {
@@ -304,39 +331,6 @@ function wireImgFallbacks(root) {
     img.dataset.wired = '1';
     img.addEventListener('error', () => { img.remove(); }, { once: true });
   });
-}
-
-/* =========================================================
-   작품 상세
-   ========================================================= */
-function openWorkScreen(id) {
-  const work = store.work(id);
-  if (!work) return;
-  workOpen = id;
-  $('#workScreen').hidden = false;
-  try { history.pushState({ dramabox: 'work', id }, ''); } catch {}
-  renderWorkScreen();
-  if (!work.scannedAt) ensureWorkTracks(work).then(() => renderWorkScreen(true)).catch(handleDriveError);
-}
-
-function closeWorkScreen(fromHistory = false) {
-  workOpen = null;
-  $('#workScreen').hidden = true;
-  $('#workScreen').innerHTML = '';
-  if (!fromHistory && history.state?.dramabox) {
-    closingUI = true;
-    try { history.back(); } catch {}
-  }
-}
-
-function groupTracks(work) {
-  const map = new Map();
-  for (const t of work.tracks || []) {
-    const key = t.sub || '';
-    if (!map.has(key)) map.set(key, []);
-    map.get(key).push(t);
-  }
-  return Array.from(map.entries()).map(([sub, tracks]) => ({ sub, tracks }));
 }
 
 function workMeta(work) {
@@ -350,80 +344,314 @@ function workMeta(work) {
   return bits.join(' · ');
 }
 
-function renderWorkScreen(keepScroll = false) {
-  const el = $('#workScreen');
+function findResume(work) {
+  if (!work) return null;
+  const tracks = work.tracks || [];
+  for (let i = 0; i < tracks.length; i += 1) {
+    const t = tracks[i];
+    const p = store.position(t.id);
+    const d = t.duration || p?.d || 0;
+    if (p && d && p.t > 8 && p.t < d - 8) return { index: i, track: t, t: p.t };
+  }
+  return null;
+}
+
+function onboardHTML() {
+  return `<section class="onboard">
+    <div class="onboard-art">${icon('wave')}</div>
+    <h2>오디오 드라마 보관함</h2>
+    <p>구글 드라이브에 모아 둔 오디오 드라마를 이어 듣고, 좋아하는 대사를 구간으로 저장해 반복해요.</p>
+    <div class="onboard-acts">
+      <button class="btn primary" type="button" data-act="connect-jjoo">${icon('drive')}01. 드씨 연결</button>
+      <button class="btn glass" type="button" data-act="sample-on">${icon('sparkle')}샘플로 체험하기</button>
+      <button class="onboard-more" type="button" data-act="add-oauth">다른 폴더 · 공개 폴더 연결</button>
+    </div>
+    <div class="onboard-feats">
+      <div>${icon('repeat-one')}<span>구간 즐겨찾기<br>A-B 반복</span></div>
+      <div>${icon('drive')}<span>여러 드라이브<br>동시 연결</span></div>
+      <div>${icon('download')}<span>한 번 들은 트랙<br>오프라인 캐시</span></div>
+    </div>
+  </section>`;
+}
+
+function sampleBannerHTML() {
+  return `<div class="sample-banner">
+    ${icon('sparkle')}
+    <span class="t">샘플 미리보기예요 · 드라이브를 연결하면 실제 작품이 보여요</span>
+    <button class="sbtn accent" type="button" data-act="connect-jjoo">연결</button>
+    <button class="scls" type="button" data-act="sample-off" aria-label="샘플 미리보기 끝내기">${icon('close')}</button>
+  </div>`;
+}
+
+function renderLibrary() {
+  const el = $('#view-library');
+  if (!sampleMode && !realStore.sources.length) {
+    el.innerHTML = onboardHTML();
+    return;
+  }
+  if (filterSource !== 'all' && !store.source(filterSource)) filterSource = 'all';
+  const works = filteredWorks();
+  const banner = sampleMode ? sampleBannerHTML() : '';
+  const mode = settings().viewMode === 'grid' ? 'grid' : 'flow';
+
+  if (!works.length) {
+    const reading = scanning.size > 0;
+    el.innerHTML = `${banner}
+      <div class="empty">
+        <div class="e-ico">${icon(reading ? 'refresh' : 'headphone', reading ? 'spin' : '')}</div>
+        <h3>${reading ? '작품을 읽어 오는 중이에요' : (filterSource !== 'all' ? '이 드라이브에는 작품이 없어요' : '작품이 아직 없어요')}</h3>
+        <p>${reading ? '잠시만 기다려 주세요.' : '드라이브 폴더 안의 작품 폴더를 읽어 오면 여기에 쌓여요.'}</p>
+      </div>`;
+    return;
+  }
+
+  const chips = store.sources.length > 1 ? `
+    <div class="chips" role="tablist" aria-label="드라이브 필터">
+      <button class="chip ${filterSource === 'all' ? 'on' : ''}" type="button" data-act="filter" data-id="all">전체<span class="n">${activeWorks().length}</span></button>
+      ${store.sources.map((s) => `<button class="chip ${filterSource === s.id ? 'on' : ''}" type="button" data-act="filter" data-id="${s.id}">${esc(s.label)}<span class="n">${store.worksOf(s.id).length}</span></button>`).join('')}
+    </div>` : '';
+
+  let body = '';
+  if (mode === 'flow') {
+    body = `${renderFlow()}
+      <div class="sec-head"><h2>모든 작품</h2><span class="count">${works.length}개</span></div>
+      <div class="worklist">${works.map(workRow).join('')}</div>`;
+  } else {
+    body = `
+      <div class="sec-head"><h2>모든 작품</h2><span class="count">${works.length}개</span></div>
+      <div class="wall">${works.map(workTile).join('')}</div>`;
+  }
+
+  el.innerHTML = `${banner}${chips}${body}`;
+  wireImgFallbacks(el);
+  if (mode === 'flow') {
+    const stage = $('#flowStage');
+    if (stage) { layoutFlow(); paintFlowCap(); bindFlowDrag(stage); }
+  }
+}
+
+function renderFlow() {
+  flowItems = carouselItems();
+  if (!flowItems.length) return '';
+  flowIndex = Math.max(0, Math.min(flowIndex, flowItems.length - 1));
+  return `
+    <div class="sec-head"><h2>최근 들은 작품</h2><span class="count">${flowItems.length}개 작품</span></div>
+    <div class="flow" id="flow">
+      <div class="flow-stage" id="flowStage" role="group" aria-label="최근 들은 작품 커버플로우" tabindex="0">
+        ${flowItems.map((w, i) => `<button class="flow-card" type="button" data-act="flow-card" data-i="${i}" aria-label="${esc(w.name)} 표지">${coverHTML(w)}</button>`).join('')}
+      </div>
+      <div class="flow-cap" id="flowCap"></div>
+    </div>`;
+}
+
+function layoutFlow() {
+  const stage = $('#flowStage');
+  if (!stage) return;
+  const cards = $$('.flow-card', stage);
+  const w = stage.clientWidth || 354;
+  const dx = Math.round(Math.min(140, Math.max(102, w * 0.29)));
+  const n = cards.length;
+  cards.forEach((el) => {
+    const i = Number(el.dataset.i);
+    let off = i - flowIndex;
+    if (n > 2) {
+      if (off > n / 2) off -= n;
+      if (off < -n / 2) off += n;
+    }
+    const a = Math.abs(off);
+    el.classList.toggle('on', a === 0);
+    el.classList.toggle('side', a === 1);
+    el.classList.toggle('near', a <= 1);
+    let x = 0, z = 60, ry = 0, s = 1, o = 1;
+    if (off === -1) { x = -dx; z = -14; ry = 32; s = 0.86; }
+    else if (off === 1) { x = dx; z = -14; ry = -32; s = 0.86; }
+    else if (a >= 2) { x = off < 0 ? -dx : dx; z = -60; ry = off < 0 ? 32 : -32; s = 0.8; o = 0; }
+    el.style.setProperty('--x', `${x}px`);
+    el.style.setProperty('--z', `${z}px`);
+    el.style.setProperty('--ry', `${ry}deg`);
+    el.style.setProperty('--s', String(s));
+    el.style.opacity = String(o);
+    el.style.zIndex = String(a === 0 ? 30 : Math.max(1, 20 - a));
+    el.setAttribute('aria-hidden', a <= 1 ? 'false' : 'true');
+    if (a === 0) el.setAttribute('aria-current', 'true'); else el.removeAttribute('aria-current');
+  });
+}
+
+function paintFlowCap() {
+  const cap = $('#flowCap');
+  if (!cap || !flowItems.length) return;
+  const work = flowItems[flowIndex];
+  if (!work) return;
+  const resume = findResume(work);
+  cap.innerHTML = `
+    <h3>${esc(work.name)}</h3>
+    <p>${esc(workMeta(work))}</p>
+    <div class="flow-dots" aria-hidden="true">${flowItems.map((_, i) => `<i class="${i === flowIndex ? 'on' : ''}"></i>`).join('')}</div>
+    <div class="flow-acts">
+      <button class="btn primary" type="button" data-act="flow-play">${icon('play')}${resume ? '이어 듣기' : '재생'}</button>
+      <button class="btn glass" type="button" data-act="flow-open">트랙 보기</button>
+    </div>`;
+}
+
+function setFlow(i) {
+  if (!flowItems.length) return;
+  flowIndex = (i + flowItems.length) % flowItems.length;
+  layoutFlow();
+  paintFlowCap();
+}
+
+function bindFlowDrag(stage) {
+  stage.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('.flow-card')) return;
+    flowDrag = { x: e.clientX, y: e.clientY };
+    try { stage.setPointerCapture(e.pointerId); } catch {}
+  });
+  stage.addEventListener('pointerup', (e) => {
+    if (!flowDrag) return;
+    const dx = e.clientX - flowDrag.x;
+    const dy = e.clientY - flowDrag.y;
+    flowDrag = null;
+    if (Math.abs(dx) > 34 && Math.abs(dx) > Math.abs(dy)) setFlow(flowIndex + (dx < 0 ? 1 : -1));
+  });
+  stage.addEventListener('pointercancel', () => { flowDrag = null; });
+  stage.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowLeft') { e.preventDefault(); setFlow(flowIndex - 1); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); setFlow(flowIndex + 1); }
+    else if (e.key === 'Enter') { e.preventDefault(); const w = flowItems[flowIndex]; if (w) openWorkScreen(w.id); }
+  });
+}
+
+function workRow(work) {
+  const n = (work.tracks || []).length;
+  const pct = Math.round(store.workProgress(work) * 100);
+  const scanningWork = !work.scannedAt;
+  const resume = findResume(work);
+  return `<div class="workitem" data-act="open-work" data-id="${work.id}" role="button" tabindex="0">
+    ${coverHTML(work)}
+    <span class="wi-main">
+      <span class="wi-title">${esc(work.name)}</span>
+      <span class="wi-meta"><span>${scanningWork ? '트랙 확인 중…' : n ? `트랙 ${n}` : '트랙 없음'}</span>${pct ? `<span class="dot"></span><span class="wi-pct">${pct}%</span>` : ''}</span>
+      ${pct > 0 ? `<span class="wi-bar"><i style="width:${pct}%"></i></span>` : ''}
+    </span>
+    <button class="wi-play" type="button" data-act="row-play" data-id="${work.id}" aria-label="${esc(work.name)} ${resume ? '이어 듣기' : '재생'}">${icon('play')}</button>
+  </div>`;
+}
+
+function workTile(work) {
+  const pct = Math.round(store.workProgress(work) * 100);
+  const n = (work.tracks || []).length;
+  return `<button class="tile" type="button" data-act="open-work" data-id="${work.id}">
+    ${coverHTML(work)}
+    <b>${esc(work.name)}</b>
+    <small>트랙 ${n}${pct ? ` · ${pct}% 들음` : ''}</small>
+    ${pct > 0 ? `<span class="tbar"><i style="width:${pct}%"></i></span>` : ''}
+  </button>`;
+}
+
+/* =========================================================
+   작품 상세 페이지 시트
+   ========================================================= */
+function groupTracks(work) {
+  const map = new Map();
+  for (const t of work.tracks || []) {
+    const key = t.sub || '';
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(t);
+  }
+  return Array.from(map.entries()).map(([sub, tracks]) => ({ sub, tracks }));
+}
+
+function openWorkScreen(id) {
+  const work = store.work(id);
+  if (!work) return;
+  const page = $('#workPage');
+  if (workOpen === id && !page.hidden) { renderWorkPage(); return; }
+  workOpen = id;
+  renderWorkPage();
+  page.hidden = false;
+  requestAnimationFrame(() => requestAnimationFrame(() => page.classList.add('open')));
+  try { history.pushState({ dramabox: 'work', id }, ''); } catch {}
+  if (!work.scannedAt) ensureWorkTracks(work).then(() => { if (workOpen === id) renderWorkPage(true); }).catch(handleDriveError);
+}
+
+function closeWorkScreen(fromHistory = false, { instant = false } = {}) {
+  const page = $('#workPage');
+  if (!workOpen && page.hidden) return;
+  workOpen = null;
+  page.classList.remove('open');
+  const clear = () => { if (!workOpen) { page.hidden = true; page.innerHTML = ''; } };
+  if (instant) clear(); else setTimeout(clear, 520);
+  if (!fromHistory && history.state?.dramabox === 'work') {
+    closingUI = true;
+    try { history.back(); } catch {}
+  }
+}
+
+function renderWorkPage(keepScroll = false) {
+  const el = $('#workPage');
   const work = store.work(workOpen);
   if (!work) { el.hidden = true; return; }
   const source = store.source(work.sourceId);
-  const scroller = el.querySelector('.ws-scroll');
-  const top = keepScroll && scroller ? scroller.scrollTop : 0;
+  const top = keepScroll ? (el.querySelector('.page-scroll')?.scrollTop || 0) : 0;
   const groups = groupTracks(work);
-  let index = 0;
   const nowId = player?.current?.track?.id;
+  const resume = findResume(work);
+  const pct = Math.round(store.workProgress(work) * 100);
+  const n = (work.tracks || []).length;
 
+  let trackNo = 0;
   const tracksHTML = groups.length ? groups.map((g) => {
     const rows = g.tracks.map((t) => {
-      const i = index++;
+      trackNo += 1;
       const pos = store.position(t.id);
       const dur = t.duration || pos?.d || 0;
       const ratio = dur ? Math.min(1, (pos?.t || 0) / dur) : 0;
       const done = ratio >= 0.95;
-      return `
-        <button class="track-row ${t.id === nowId ? 'now' : ''}" data-act="play-track" data-index="${i}">
-          <span class="ti">${i + 1}</span>
-          <span class="tn">
-            <b>${esc(t.name)}</b>
-            ${pos && pos.t > 5 && !done ? `<small>${fmtTime(pos.t)} 지점에서 멈춤</small>` : ''}
-          </span>
-          ${ratio > 0 && !done ? `<span class="pos"><i style="width:${ratio * 100}%"></i></span>` : ''}
-          ${done ? `<span class="dur done">${icon('check')}</span>` : `<span class="dur">${dur ? fmtTime(dur) : ''}</span>`}
-        </button>`;
-    }).join('');
-    return `
-      <div class="trackgroup">
-        <div class="trackgroup-head">
-          <h3>${esc(g.sub || (groups.length > 1 ? '본편' : '트랙'))}</h3>
-          <span class="ln"></span>
-          <span class="n">${g.tracks.length}</span>
-        </div>
-        <div class="tracklist">${rows}</div>
+      const isNow = t.id === nowId;
+      return `<div class="trow ${isNow ? 'now' : ''}" data-act="play-track" data-wi="${work.id}" data-ti="${t.id}" role="button" tabindex="0">
+        <span class="ti">${isNow ? '<span class="eq" aria-hidden="true"><i></i><i></i><i></i></span>' : trackNo}</span>
+        <span class="tn">
+          <b>${esc(t.name)}</b>
+          ${pos && pos.t > 8 && !done ? `<small>${fmtTime(pos.t)} 지점에서 멈춤</small>` : ''}
+        </span>
+        ${ratio > 0 && !done ? `<span class="pos"><i style="width:${ratio * 100}%"></i></span>` : ''}
+        ${done && !isNow ? `<span class="dur done">${icon('check')}</span>` : `<span class="dur">${dur ? fmtTime(dur) : ''}</span>`}
+        <button class="tadd" type="button" data-act="queue-add" data-wi="${work.id}" data-ti="${t.id}" aria-label="재생목록에 담기">${icon('queue-plus')}</button>
       </div>`;
+    }).join('');
+    return `<div class="tgroup">
+      <div class="tgroup-head"><h3>${esc(g.sub || (groups.length > 1 ? '본편' : '트랙'))}</h3><span class="ln"></span><span class="n">${g.tracks.length}</span></div>
+      <div class="tlist">${rows}</div>
+    </div>`;
   }).join('') : `<div class="empty" style="padding:30px 10px">
-      <div class="emoji">${icon('headphone')}</div>
+      <div class="e-ico">${icon(work.scannedAt ? 'headphone' : 'refresh', work.scannedAt ? '' : 'spin')}</div>
       <h3>${work.scannedAt ? '오디오 파일이 없어요' : '트랙을 읽는 중…'}</h3>
       <p>${work.scannedAt ? '이 폴더에 mp3·m4a 파일이 있는지 확인해 주세요.' : '잠시만 기다려 주세요.'}</p>
     </div>`;
 
-  const hasResume = (work.tracks || []).some((t) => {
-    const p = store.position(t.id);
-    const d = t.duration || p?.d || 0;
-    return p && d && p.t > 5 && p.t < d - 5;
-  });
-
-  el.innerHTML = `
-    <div class="ws-head">
-      <button class="icon-btn" data-act="close-work" aria-label="뒤로">${icon('chev-left')}</button>
-      <span class="grow"></span>
-      <button class="icon-btn" data-act="work-more" aria-label="작품 메뉴">${icon('settings')}</button>
+  el.innerHTML = `<div class="page-sheet">
+    <div class="page-head">
+      <button class="icon-btn" type="button" data-act="close-work" aria-label="뒤로">${icon('chev-left')}</button>
+      <span class="sp"></span>
+      <button class="icon-btn" type="button" data-act="work-more" aria-label="작품 메뉴">${icon('more')}</button>
     </div>
-    <div class="ws-scroll">
+    <div class="page-scroll">
       <div class="ws-hero">
         ${coverHTML(work)}
-        <div class="info">
-          ${source ? `<span class="src-tag accent"><span class="d"></span>${esc(source.label)}</span>` : ''}
-          <h1>${esc(work.name)}</h1>
-          <p class="meta">${workMeta(work)}</p>
-        </div>
+        <h1>${esc(work.name)}</h1>
+        <p class="meta">${source && source.kind !== 'sample' ? `${esc(source.label)} · ` : ''}${esc(workMeta(work))}</p>
+        ${pct > 0 ? `<div class="ws-progress"><span>${pct}%</span><span class="bar"><i style="width:${pct}%"></i></span><span>${n}트랙</span></div>` : ''}
       </div>
-      <div class="ws-actions">
-        <button class="btn primary" data-act="play-work">${icon('play')} 전체 재생</button>
-        ${hasResume ? `<button class="btn soft" data-act="resume-work">${icon('headphone')} 이어 듣기</button>` : ''}
+      <div class="ws-acts">
+        <button class="btn primary" type="button" data-act="work-play">${icon('play')}${resume ? '이어 듣기' : '처음부터 재생'}</button>
+        <button class="btn glass icononly" type="button" data-act="work-queue-all" aria-label="이 작품 전체를 재생목록에 담기" title="전체를 재생목록에 담기">${icon('queue-plus')}</button>
       </div>
       ${tracksHTML}
-    </div>`;
-  if (keepScroll && scroller) {
-    const next = el.querySelector('.ws-scroll');
-    if (next) next.scrollTop = top;
+    </div>
+  </div>`;
+  if (keepScroll) {
+    const sc = el.querySelector('.page-scroll');
+    if (sc) sc.scrollTop = top;
   }
   wireImgFallbacks(el);
 }
@@ -431,12 +659,48 @@ function renderWorkScreen(keepScroll = false) {
 /* =========================================================
    재생
    ========================================================= */
+let cacheChain = Promise.resolve();
+const cacheQueued = new Set();
+
+/** 한 번 들은 트랙을 IndexedDB playCache에 조용히 저장한다 (한 번에 하나씩) */
+function queueCache(source, track) {
+  if (!source || !track?.id) return;
+  if (source.kind !== 'oauth' && source.kind !== 'public') return;
+  if (cacheQueued.has(track.id)) return;
+  cacheQueued.add(track.id);
+  cacheChain = cacheChain.then(async () => {
+    try {
+      const already = await Cache.cacheGet(track.id, { size: track.size });
+      if (already) return;
+      const url = drive.streamUrl(source, track.id);
+      await Cache.cacheFromUrl(track.id, url, {
+        size: track.size,
+        meta: { trackName: track.name },
+      });
+    } catch {} finally { cacheQueued.delete(track.id); }
+  });
+}
+
 function setupPlayer() {
   player = new Player({
     audio: $('#audio'),
     resolver: {
-      url: (source, track) => drive.streamUrl(source, track.id),
-      blob: (source, track) => drive.blob(source, track.id),
+      async resolve(source, track) {
+        if (!source || !track) return null;
+        if (source.kind === 'sample') {
+          const url = sampleAudioUrl(track);
+          return url ? { url } : null;
+        }
+        const cached = await Cache.cacheGet(track.id, { size: track.size });
+        if (cached && cached.blob) {
+          const url = URL.createObjectURL(cached.blob);
+          return { url, fromCache: true };
+        }
+        queueCache(source, track);
+        return null;   // → player가 스트리밍 주소로 재생
+      },
+      url(source, track) { return drive.streamUrl(source, track.id); },
+      blob(source, track) { return drive.blob(source, track.id); },
     },
     onPosition(track, t, d) {
       store.setPosition(track.id, t, d);
@@ -445,71 +709,120 @@ function setupPlayer() {
     },
     onDuration(track, d) { track.duration = d; saveSoon(); },
     onNotice(msg) { toast(msg, { ms: 2800 }); },
-    onRecent(item) { store.bumpRecent(item.work.id, item.track.id); if (view === 'queue') scheduleRefresh(); },
+    onRecent(item) {
+      store.bumpRecent(item.work.id, item.track.id);
+      if (view === 'queue') scheduleRefresh();
+    },
   });
-  player.addEventListener('state', () => { updatePlayerUI(); updateMini(); });
+  player.addEventListener('state', () => {
+    updatePlayerUI();
+    updateMini();
+    if (view === 'queue') scheduleRefresh();
+  });
   player.addEventListener('time', () => { paintTime(); });
   player.addEventListener('tick', () => { updateSleepLabel(); });
-  player.addEventListener('track', () => { updatePlayerUI(); updateMini(); saveSoon(); });
+  player.addEventListener('track', () => {
+    updatePlayerUI();
+    updateMini();
+    updateMediaSession();
+    saveSoon();
+  });
   player.addEventListener('finished', () => { updatePlayerUI(); updateMini(); });
   bindPlayerControls();
 }
 
-function settingsSkip() { return Number(store.settings.skipSec) || 15; }
+function sourceFor(work) { return store.source(work?.sourceId); }
 
 async function playWork(work, index = 0, { seekTo = null, ab = null, autoplay = true } = {}) {
   if (!work) return;
-  if (!work.scannedAt || !(work.tracks || []).length) {
-    try { await ensureWorkTracks(work); } catch (e) { handleDriveError(e); return; }
-  }
+  try { if (!work.scannedAt || !(work.tracks || []).length) await ensureWorkTracks(work); } catch (e) { handleDriveError(e); return; }
   if (!(work.tracks || []).length) { toast('재생할 트랙이 없어요.', { error: true }); return; }
-  const source = store.source(work.sourceId);
+  const source = sourceFor(work);
   if (!source) { toast('드라이브 연결을 찾을 수 없어요.', { error: true }); return; }
   const items = work.tracks.map((t) => ({ track: t, work, source, resumeAt: 0 }));
   const i = Math.max(0, Math.min(index, items.length - 1));
-  if (seekTo == null) {
+  let startAt = seekTo;
+  if (startAt == null) {
     const p = store.position(items[i].track.id);
     const d = items[i].track.duration || p?.d || 0;
-    if (p && d && p.t > 5 && p.t < d - 5) items[i].resumeAt = p.t;
+    if (p && d && p.t > 8 && p.t < d - 8) startAt = p.t;
   }
-  const startAt = seekTo != null ? seekTo : items[i].resumeAt;
   player.loadQueue(items, i, { autoplay, seekTo: startAt });
-  if (ab) player.setAB(ab.a, ab.b);
-  else player.clearAB();
+  if (ab) player.setAB(ab.a, ab.b); else player.clearAB();
   updatePlayerUI();
+  updateMini();
   openPlayer();
+}
+
+/** 선택한 트랙 하나만 재생 — 화면 목록 전체를 재생목록에 넣지 않는다 */
+async function playTrackOnly(work, trackId, { seekTo = null, open = true } = {}) {
+  if (!work) return;
+  try { if (!work.scannedAt || !(work.tracks || []).length) await ensureWorkTracks(work); } catch (e) { handleDriveError(e); return; }
+  const track = (work.tracks || []).find((t) => t.id === trackId);
+  if (!track) { toast('트랙을 찾을 수 없어요.', { error: true }); return; }
+  const source = sourceFor(work);
+  if (!source) { toast('드라이브 연결을 찾을 수 없어요.', { error: true }); return; }
+  let startAt = seekTo;
+  if (startAt == null) {
+    const p = store.position(track.id);
+    const d = track.duration || p?.d || 0;
+    if (p && d && p.t > 8 && p.t < d - 8) startAt = p.t;
+  }
+  player.loadOne({ track, work, source, resumeAt: 0 }, { autoplay: true, seekTo: startAt });
+  player.clearAB();
+  updatePlayerUI();
+  updateMini();
+  if (open) openPlayer();
 }
 
 function resumeWork(work) {
   if (!work) return;
-  const idx = (work.tracks || []).findIndex((t) => {
-    const p = store.position(t.id);
-    const d = t.duration || p?.d || 0;
-    return p && d && p.t > 5 && p.t < d - 5;
-  });
-  playWork(work, idx >= 0 ? idx : 0);
+  const r = findResume(work);
+  playWork(work, r ? r.index : 0);
 }
 
-function playTrackAt(work, index, opts = {}) {
-  playWork(work, index, opts);
+function enqueueTrack(work, trackId) {
+  if (!work) return;
+  const track = (work.tracks || []).find((t) => t.id === trackId);
+  const source = sourceFor(work);
+  if (!track || !source) return;
+  const n = player.enqueue({ track, work, source, resumeAt: 0 });
+  toast(`재생목록에 담았어요 · ${n}개`);
+  if (view === 'queue') renderView({ refresh: true });
 }
 
-/* ---------- player overlay ---------- */
-function playerIsOpen() { return playerEl && playerEl.classList.contains('open'); }
+function enqueueWork(work) {
+  if (!work) return;
+  const source = sourceFor(work);
+  if (!source || !(work.tracks || []).length) { toast('담을 트랙이 없어요.', { error: false }); return; }
+  let n = player.queue.length;
+  for (const t of work.tracks) n = player.enqueue({ track: t, work, source, resumeAt: 0 });
+  toast(`‘${work.name}’ ${work.tracks.length}트랙을 재생목록에 담았어요`);
+  if (view === 'queue') renderView({ refresh: true });
+}
+
+/* ---------- 플레이어 오버레이 ---------- */
+function playerIsOpen() { return $('#player')?.classList.contains('open'); }
 
 function openPlayer() {
-  if (!playerEl || playerIsOpen()) { updateMini(); return; }
-  playerEl.hidden = false;
-  requestAnimationFrame(() => playerEl.classList.add('open'));
-  try { history.pushState({ dramabox: 'player' }, ''); } catch {}
+  const el = $('#player');
+  if (!el) return;
+  if (playerIsOpen()) { updatePlayerUI(); updateMini(); return; }
+  el.hidden = false;
+  $('#playerSheet').classList.remove('full');
+  $('#playerSheet').style.transform = '';
   updatePlayerUI();
+  requestAnimationFrame(() => requestAnimationFrame(() => el.classList.add('open')));
+  try { history.pushState({ dramabox: 'player' }, ''); } catch {}
   updateMini();
 }
 
 function closePlayer(fromHistory = false) {
   if (!playerIsOpen()) return;
-  playerEl.classList.remove('open');
-  setTimeout(() => { if (!playerIsOpen()) playerEl.hidden = true; }, 280);
+  const el = $('#player');
+  el.classList.remove('open');
+  $('#playerSheet').classList.remove('full');
+  setTimeout(() => { if (!playerIsOpen()) el.hidden = true; }, 560);
   updateMini();
   if (!fromHistory && history.state?.dramabox === 'player') {
     closingUI = true;
@@ -517,84 +830,130 @@ function closePlayer(fromHistory = false) {
   }
 }
 
+function setPlayerFull(full) {
+  const sheet = $('#playerSheet');
+  sheet.classList.remove('dragging');
+  sheet.style.transform = '';
+  sheet.classList.toggle('full', !!full);
+  if (playerIsOpen()) updatePlayerUI();
+}
+
 window.addEventListener('popstate', () => {
   if (closingUI) { closingUI = false; return; }
-  if (playerIsOpen()) { closePlayer(true); return; }
-  if (workOpen) { closeWorkScreen(true); }
+  if (cmdOpen) { closeSearch(true); return; }
+  if (workOpen) { closeWorkScreen(true); return; }
+  if (playerIsOpen()) closePlayer(true);
 });
 
-function updatePlayerUI() {
+const artCache = new Map();
+function artworkDataUrl(work) {
+  const key = work?.id || work?.name || 'x';
+  if (artCache.has(key)) return artCache.get(key);
+  try {
+    const c = document.createElement('canvas');
+    c.width = 512; c.height = 512;
+    const g = c.getContext('2d');
+    const [c1, c2] = gradient(work);
+    const lg = g.createLinearGradient(0, 0, 512, 512);
+    lg.addColorStop(0, c1); lg.addColorStop(1, c2);
+    g.fillStyle = lg; g.fillRect(0, 0, 512, 512);
+    g.fillStyle = 'rgba(255,255,255,.94)';
+    g.font = '800 230px -apple-system, "Pretendard Variable", "Noto Sans KR", sans-serif';
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.fillText(initialOf(work?.name), 256, 272);
+    const url = c.toDataURL('image/png');
+    artCache.set(key, url);
+    return url;
+  } catch { return ''; }
+}
+
+function updateMediaSession() {
   const item = player?.current;
-  const sleepLabel = $('#sleepLabel');
-  const repeatLabel = $('#repeatLabel');
-  const speedLabel = $('#speedLabel');
-  const abLabel = $('#abLabel');
+  if (!item) return;
+  const src = settings().artHidden ? '' : coverSrc(item.work);
+  const art = [];
+  if (src) art.push({ src, sizes: '512x512' });
+  const gen = artworkDataUrl(item.work);
+  if (gen) art.push({ src: gen, sizes: '512x512', type: 'image/png' });
+  player.updateMediaMeta({ title: item.track.name, artist: item.work.name, artwork: art });
+}
 
-  $('#backLabel').textContent = String(settingsSkip());
-  $('#fwdLabel').textContent = String(settingsSkip());
+function formatRate(r) {
+  const n = Math.round(Number(r) * 100) / 100;
+  return (Math.round(n * 10) === n * 10 ? n.toFixed(1) : String(n)) + 'x';
+}
 
+function updatePlayerUI() {
+  if (!player) return;
+  const item = player.current;
+  const backLabel = $('#backLabel');
+  const fwdLabel = $('#fwdLabel');
+  if (backLabel) backLabel.textContent = String(settingsSkip());
+  if (fwdLabel) fwdLabel.textContent = String(settingsSkip());
   if (!item) {
-    $('#npWork').textContent = '작품을 선택해 주세요';
-    $('#npTrack').textContent = '—';
+    $('#npWork').textContent = '';
+    $('#npTrack').textContent = '재생할 트랙을 골라 주세요';
     $('#npSub').textContent = '';
+    paintTime(true);
     return;
   }
   const { work, track, source } = item;
   $('#npWork').textContent = work.name;
   $('#npTrack').textContent = track.name;
-  $('#npSub').textContent = [track.sub, source?.label].filter(Boolean).join(' · ');
-  $('#playerEyebrow').textContent = player.playing ? '재생 중' : '일시정지';
+  $('#npSub').textContent = [track.sub, source && source.kind !== 'sample' ? source.label : '샘플 미리보기'].filter(Boolean).join(' · ');
+  const eyebrow = `${player.playing ? '재생 중' : '일시정지'}${player.queue.length > 0 ? ` · ${player.index + 1}/${player.queue.length}` : ''}`;
+  $('#playerEyebrow').textContent = eyebrow;
 
-  /* art */
+  /* 앨범아트 */
   const art = $('#art');
-  const [c1, c2] = gradientFor(work.name);
+  const [c1, c2] = gradient(work);
   art.style.setProperty('--c1', c1);
   art.style.setProperty('--c2', c2);
-  const hidden = !!store.settings.artHidden;
+  const hidden = !!settings().artHidden;
+  $('#artWrap').classList.toggle('off', hidden);
   const src = coverSrc(work);
-  art.classList.toggle('off', hidden);
   if (src && !hidden) {
     if (art.dataset.src !== src) {
       art.innerHTML = `<img src="${esc(src)}" alt="" />`;
       art.dataset.src = src;
       wireImgFallbacks(art);
     }
-  } else {
+  } else if (art.dataset.src !== '') {
     art.innerHTML = `<span class="initial">${esc(initialOf(work.name))}</span>`;
     art.dataset.src = '';
   }
-  $('#btnArt').setAttribute('aria-pressed', String(!hidden));
-  $('#artLabel').textContent = hidden ? '앨범아트 OFF' : '앨범아트 ON';
+  const btnArt = $('#btnArt');
+  btnArt.setAttribute('aria-pressed', String(!hidden));
+  btnArt.classList.toggle('on', !hidden);
 
-  /* play button */
+  /* 재생 버튼 */
   $('#btnPlay').innerHTML = icon(player.playing ? 'pause' : 'play');
   $('#btnPlay').setAttribute('aria-label', player.playing ? '일시정지' : '재생');
 
-  /* repeat */
-  const repeatMap = { off: ['끔', 'repeat', false], all: ['전체', 'repeat', true], one: ['한 곡', 'repeat-one', true] };
+  /* 반복 */
+  const repeatMap = { off: ['반복 끔', 'repeat', false], all: ['전체 반복', 'repeat', true], one: ['한 곡 반복', 'repeat-one', true] };
   const [rl, ri, ron] = repeatMap[player.repeat] || repeatMap.off;
-  repeatLabel.textContent = rl;
+  $('#repeatLabel').textContent = rl;
   $('#btnRepeat').classList.toggle('on', ron);
   $('#btnRepeat').querySelector('use').setAttribute('href', '#i-' + ri);
 
-  /* speed */
-  speedLabel.textContent = player.rate.toFixed(1) + 'x';
+  /* 배속 */
+  $('#speedLabel').textContent = formatRate(player.rate);
 
-  /* ab */
+  /* A-B */
   const { a, b, active } = player.ab;
   $('#aTime').textContent = a != null ? fmtTime(a) : '--:--';
   $('#bTime').textContent = b != null ? fmtTime(b) : '--:--';
   $('#abA').classList.toggle('set', a != null);
   $('#abB').classList.toggle('set', b != null);
-  $('#abLoop').classList.toggle('on', !!(active && b != null));
-  $('#abLoop').textContent = active && b != null ? '반복 중' : '반복 ON';
-  $('#abState').textContent = b != null ? (active ? 'A↔B 반복 중' : 'A-B 준비됨') : (a != null ? 'A 지점만 지정' : '대기');
-  $('#abState').classList.toggle('loop', !!(active && b != null));
-  if (abLabel) abLabel.textContent = b != null ? (active ? 'A-B 켜짐' : 'A-B') : 'AB';
-  $('#btnAB').classList.toggle('on', !!(active && b != null));
+  const loopOn = !!(active && b != null);
+  $('#abLoop').textContent = loopOn ? '반복 중' : '반복 켜기';
+  $('#abLoop').classList.toggle('off', !loopOn);
+  $('#abbox').classList.toggle('loop', loopOn);
+  $('#abState').textContent = b != null ? (loopOn ? 'A↔B 반복 중' : 'A-B 준비됨') : (a != null ? 'A 지점만 지정' : '대기');
   $('#abHint').textContent = b != null
-    ? (active ? `${fmtTime(a)} ~ ${fmtTime(b)} 구간을 반복하고 있어요.` : 'B 끝을 잡았어요. 반복 ON을 누르면 그 구간만 돌아요.')
-    : 'A와 B를 잡으면 그 구간만 반복해요.';
+    ? (loopOn ? `${fmtTime(a)} ~ ${fmtTime(b)} 구간을 반복하고 있어요.` : 'B 끝을 잡았어요. 반복을 켜면 그 구간만 돌아요.')
+    : (a != null ? 'B 끝을 잡으면 바로 A↔B 반복이 시작돼요.' : 'A와 B를 잡으면 그 구간만 반복해요.');
   $('#abHint').classList.toggle('warn', b == null && a != null);
 
   renderSegments();
@@ -605,7 +964,7 @@ function updatePlayerUI() {
 function updateSleepLabel() {
   const label = $('#sleepLabel');
   const btn = $('#btnSleep');
-  if (!label || !btn) return;
+  if (!label || !btn || !player) return;
   if (player.sleep.mode === 'min') {
     label.textContent = fmtClock(player.sleepRemaining());
     btn.classList.add('on');
@@ -618,79 +977,119 @@ function updateSleepLabel() {
   }
 }
 
-let lastPaint = 0;
 function paintTime(force = false) {
+  if (!player) return;
   const nowMs = performance.now();
   if (!force && nowMs - lastPaint < 70) return;
   lastPaint = nowMs;
   const d = player.duration || 0;
   const t = player.time || 0;
   const ratio = d ? Math.min(1, t / d) : 0;
-  $('#timeNow').textContent = fmtTime(t);
-  $('#timeTotal').textContent = d ? fmtTime(d) : '--:--';
-  if (!seeking) $('#seekRange').value = String(Math.round(ratio * 1000));
-  $('#seekFill').style.width = `${ratio * 100}%`;
-  $('#seekThumb').style.left = `${ratio * 100}%`;
-  const { a, b } = player.ab;
+  const tn = $('#timeNow'); const tt = $('#timeTotal');
+  if (tn) tn.textContent = fmtTime(t);
+  if (tt) tt.textContent = d ? fmtTime(d) : '--:--';
+  if (!seeking) { const r = $('#seekRange'); if (r) r.value = String(Math.round(ratio * 1000)); }
+  const fill = $('#seekFill'); if (fill) fill.style.width = `${ratio * 100}%`;
+  const thumb = $('#seekThumb'); if (thumb) thumb.style.left = `${ratio * 100}%`;
+  const { a, b } = player.ab || {};
   const abEl = $('#seekAB');
-  if (a != null && b != null && d) {
-    const left = Math.min(100, a / d * 100);
-    const width = Math.max(0.8, Math.min(100 - left, (b - a) / d * 100));
-    abEl.hidden = false;
-    abEl.style.left = `${left}%`;
-    abEl.style.width = `${width}%`;
-  } else {
-    abEl.hidden = true;
+  if (abEl) {
+    if (a != null && b != null && d) {
+      const left = Math.min(100, a / d * 100);
+      const width = Math.max(0.8, Math.min(100 - left, (b - a) / d * 100));
+      abEl.hidden = false; abEl.style.left = `${left}%`; abEl.style.width = `${width}%`;
+    } else abEl.hidden = true;
   }
-  updateMiniProgress(ratio);
-}
-
-function updateMiniProgress(ratio) {
+  const markA = $('#seekA'); const markB = $('#seekB');
+  if (markA) { if (a != null && d) { markA.hidden = false; markA.style.left = `${Math.min(100, a / d * 100)}%`; } else markA.hidden = true; }
+  if (markB) { if (b != null && d) { markB.hidden = false; markB.style.left = `${Math.min(100, b / d * 100)}%`; } else markB.hidden = true; }
   const bar = $('#miniBar');
-  if (!bar) return;
-  bar.style.width = `${(ratio || 0) * 100}%`;
+  if (bar) bar.style.width = `${ratio * 100}%`;
 }
 
 function renderSegments() {
   const list = $('#segList');
+  const empty = $('#segEmpty');
+  const count = $('#segCount');
   if (!list) return;
   const item = player?.current;
-  if (!item) { list.innerHTML = ''; return; }
+  if (!item) { list.innerHTML = ''; if (empty) empty.hidden = false; if (count) count.textContent = ''; return; }
   const segs = store.segmentsForTrack(item.track.id);
-  if (!segs.length) {
-    list.innerHTML = `<li class="abhint" style="padding:10px 2px 4px">저장한 구간이 없어요. A·B를 잡고 <b>+ 구간 저장</b>을 눌러 보세요.</li>`;
-    return;
-  }
-  list.innerHTML = segs.map((g) => `
-    <li class="seg" data-act="seg-play" data-id="${g.id}" role="button" tabindex="0">
+  if (count) count.textContent = segs.length ? `${segs.length}개` : '';
+  if (empty) empty.hidden = segs.length > 0;
+  const { a, b } = player.ab || {};
+  list.innerHTML = segs.map((g) => {
+    const q = (g.quote || '').trim();
+    const memo = (g.memo || '').trim();
+    const isCur = a != null && Math.abs(a - g.a) < 0.05 && ((b == null && g.b == null) || (b != null && g.b != null && Math.abs(b - g.b) < 0.05));
+    return `<li class="seg ${isCur ? 'current' : ''}" data-act="seg-play" data-id="${g.id}" role="button" tabindex="0">
       <span class="st">${esc(fmtStamp(g))}</span>
-      <span class="sb"><b>${esc(g.memo || '메모 없음')}</b><p>${g.b != null ? 'A↔B 무한 반복' : '이 지점으로 이동'}</p></span>
-      <button class="sdel" data-act="seg-del" data-id="${g.id}" aria-label="구간 삭제">${icon('trash')}</button>
-    </li>`).join('');
+      <span class="sb">${q ? `<q>${esc(q)}</q>` : ''}${memo ? `<b>${esc(memo)}</b>` : (q ? '' : `<b class="quote-only">메모 없음</b>`)}</span>
+      <span class="s-side">${g.b != null ? '<span class="s-loop">A↔B</span>' : ''}<button class="sdel" type="button" data-act="seg-del" data-id="${g.id}" aria-label="구간 삭제">${icon('trash')}</button></span>
+    </li>`;
+  }).join('');
 }
 
-/* ---------- player controls ---------- */
+function pulse(el) {
+  if (!el) return;
+  el.classList.remove('pulse');
+  void el.offsetWidth;
+  el.classList.add('pulse');
+}
+
+function quickSaveSegment() {
+  const item = player?.current;
+  if (!item) { toast('재생 중인 트랙이 없어요.'); return; }
+  const { a, b } = player.ab || {};
+  const useAB = a != null && b != null && b > a + 0.5;
+  const start = Math.max(0, useAB ? a : player.time);
+  const end = useAB ? b : null;
+  const seg = store.addSegment({ workId: item.work.id, trackId: item.track.id, a: start, b: end, quote: '', memo: '', isPrivate: true });
+  pulse($('#btnMark'));
+  toast(useAB ? `구간을 저장했어요 · ${fmtStamp(seg)}` : `지점을 저장했어요 · ${fmtTime(seg.a)}`, {
+    action: { label: '메모 달기', fn: () => editSegmentSheet(seg.id) },
+  });
+  renderSegments();
+  if (view === 'bookmarks') renderView({ refresh: true });
+}
+
+/* ---------- 플레이어 조작 ---------- */
 function bindPlayerControls() {
   $('#btnClosePlayer').onclick = () => closePlayer();
+  $('#playerScrim').onclick = () => closePlayer();
   $('#btnPlay').onclick = () => player.toggle();
   $('#btnPrev').onclick = () => player.prev();
   $('#btnNext').onclick = () => player.next({ manual: true });
   $('#btnBack').onclick = () => player.skip(-settingsSkip());
   $('#btnFwd').onclick = () => player.skip(settingsSkip());
   $('#btnRepeat').onclick = () => player.cycleRepeat();
-
   $('#btnSpeed').onclick = () => openSpeedSheet();
-  $('#btnAB').onclick = () => {
-    if (player.ab.a == null) { player.setABPoint('a'); toast(`A 지점 ${fmtTime(player.time)}`); }
-    else if (player.ab.b == null) { player.setABPoint('b'); toast(player.ab.b != null ? `B 지점 ${fmtTime(player.ab.b)}` : 'B는 A보다 뒤에 있어야 해요.', { error: player.ab.b == null }); }
-    else player.toggleAB();
-  };
-  $('#btnMark').onclick = () => saveSegmentSheet({ a: player.time, b: null });
-
-  $('#btnSleep').onclick = () => openSleepSheet();
   $('#btnArt').onclick = () => toggleArt();
+  $('#btnSleep').onclick = () => openSleepSheet();
+  $('#btnMark').onclick = () => quickSaveSegment();
+  $('#btnTrackList').onclick = () => { const w = player?.current?.work; if (w) openWorkScreen(w.id); };
+
+  $('#abA').onclick = () => {
+    player.setABPoint('a');
+    toast(`A 지점 ${fmtTime(player.ab.a)}`);
+  };
+  $('#abB').onclick = () => {
+    player.setABPoint('b');
+    if (player.ab.b != null) toast(`B 지점 ${fmtTime(player.ab.b)} · A↔B 반복 시작`);
+  };
+  $('#abLoop').onclick = () => {
+    if (player.ab.b == null) { toast('먼저 A와 B를 잡아 주세요.'); return; }
+    player.toggleAB();
+  };
+  $('#abClear').onclick = () => {
+    if (player.ab.a == null && player.ab.b == null) return;
+    player.clearAB();
+    toast('A-B 구간을 해제했어요');
+  };
 
   const range = $('#seekRange');
+  const seekTrack = $('#seekTrack');
+  range.addEventListener('pointerdown', () => { seeking = true; seekTrack.classList.add('drag'); });
   range.addEventListener('input', () => {
     seeking = true;
     const d = player.duration || 0;
@@ -700,33 +1099,72 @@ function bindPlayerControls() {
     $('#seekThumb').style.left = `${Number(range.value) / 10}%`;
   });
   const applySeek = () => {
+    seekTrack.classList.remove('drag');
     if (!seeking) return;
+    seeking = false;
     const d = player.duration || 0;
     const t = d * (Number(range.value) / 1000);
-    seeking = false;
     player.seek(t);
   };
   range.addEventListener('change', applySeek);
   range.addEventListener('pointerup', applySeek);
   range.addEventListener('touchend', applySeek);
 
-  $('#abA').onclick = () => { player.setABPoint('a'); };
-  $('#abB').onclick = () => { player.setABPoint('b'); };
-  $('#abLoop').onclick = () => player.toggleAB();
-  $('#abSave').onclick = () => saveSegmentSheet({ a: player.ab.a, b: player.ab.b });
-
-  $('#miniBody').onclick = () => openPlayer();
-  $('#miniPlay').onclick = (e) => { e.stopPropagation(); player.toggle(); };
+  /* Vaul 스타일 드래그: 핸들을 아래로 끌면 닫기, 위로 끌면 확장 */
+  const grip = $('#playerGrip');
+  const sheet = $('#playerSheet');
+  let drag = null;
+  grip.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('button')) return;
+    const isFull = sheet.classList.contains('full');
+    drag = { startY: e.clientY, startAt: performance.now(), isFull, moved: false };
+    sheet.classList.add('dragging');
+    try { grip.setPointerCapture(e.pointerId); } catch {}
+  });
+  grip.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    const dy = e.clientY - drag.startY;
+    if (Math.abs(dy) > 4) drag.moved = true;
+    const t = drag.isFull ? Math.max(-24, dy) : Math.max(-120, dy);
+    sheet.style.transform = `translate(-50%, ${t}px)`;
+  });
+  const endDrag = (e) => {
+    if (!drag) return;
+    const d = drag;
+    drag = null;
+    const dy = (e.clientY ?? d.startY) - d.startY;
+    const dt = Math.max(1, performance.now() - d.startAt);
+    const v = dy / dt;
+    sheet.classList.remove('dragging');
+    sheet.style.transform = '';
+    if (!d.moved) {
+      if (d.isFull) setPlayerFull(false);
+      return;
+    }
+    if (!d.isFull) {
+      if (dy < -55 || v < -0.45) setPlayerFull(true);
+      else if (dy > 120 || v > 0.85) closePlayer();
+    } else if (dy > 85 || v > 0.65) {
+      setPlayerFull(false);
+    }
+  };
+  grip.addEventListener('pointerup', endDrag);
+  grip.addEventListener('pointercancel', () => {
+    if (!drag) return;
+    drag = null;
+    sheet.classList.remove('dragging');
+    sheet.style.transform = '';
+  });
 }
 
 function toggleArt() {
-  const next = !store.settings.artHidden;
-  store.setSetting('artHidden', next);
-  document.documentElement.classList.toggle('no-art', next);
-  document.body.classList.toggle('no-art', next);
+  const next = !settings().artHidden;
+  setSetting('artHidden', next);
+  applyArt();
   updatePlayerUI();
   renderView({ refresh: true });
-  if (workOpen) renderWorkScreen(true);
+  if (workOpen) renderWorkPage(true);
+  updateMediaSession();
   toast(next ? '앨범아트를 숨겼어요 (일코 모드)' : '앨범아트를 다시 보여요');
 }
 
@@ -736,17 +1174,18 @@ function updateMini() {
   const item = player?.current;
   const open = playerIsOpen();
   if (!item || open) { mini.hidden = true; return; }
+  const wasHidden = mini.hidden;
   mini.hidden = false;
   $('#miniTrack').textContent = item.track.name;
   $('#miniWork').textContent = item.work.name;
-  $('#miniTime').textContent = fmtTime(player.time);
   $('#miniPlay').innerHTML = icon(player.playing ? 'pause' : 'play');
-  const [c1, c2] = gradientFor(item.work.name);
+  $('#miniPlay').setAttribute('aria-label', player.playing ? '일시정지' : '재생');
+  const [c1, c2] = gradient(item.work);
   const artEl = $('#miniArt');
   artEl.style.setProperty('--c1', c1);
   artEl.style.setProperty('--c2', c2);
   const src = coverSrc(item.work);
-  if (src && !store.settings.artHidden) {
+  if (src && !settings().artHidden) {
     if (artEl.dataset.src !== src) {
       artEl.innerHTML = `<img src="${esc(src)}" alt="" />`;
       artEl.dataset.src = src;
@@ -757,16 +1196,17 @@ function updateMini() {
     artEl.dataset.src = '';
   }
   const d = player.duration || 0;
-  updateMiniProgress(d ? player.time / d : 0);
+  const bar = $('#miniBar');
+  if (bar) bar.style.width = `${(d ? Math.min(1, player.time / d) : 0) * 100}%`;
+  if (wasHidden) { mini.style.animation = 'none'; void mini.offsetWidth; mini.style.animation = ''; }
 }
 
-/* ---------- sheets ---------- */
+/* ---------- 플레이어 시트들 ---------- */
 function openSpeedSheet() {
-  const speeds = [0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0];
   const { el } = openSheet({
     title: '재생 속도',
     desc: '목소리 높낮이는 그대로 두고 속도만 바꿔요.',
-    body: `<div class="picker" id="speedPick">${speeds.map((s) => `<button data-s="${s}" class="${Math.abs(player.rate - s) < 0.01 ? 'on' : ''}">${s.toFixed(1)}x</button>`).join('')}</div>`,
+    body: `<div class="picker" id="speedPick">${SPEEDS.map((s) => `<button type="button" data-s="${s}" class="${Math.abs(player.rate - s) < 0.01 ? 'on' : ''}">${formatRate(s)}</button>`).join('')}</div>`,
   });
   el.querySelectorAll('[data-s]').forEach((b) => {
     b.onclick = () => { player.setRate(Number(b.dataset.s)); closeSheet(); };
@@ -776,18 +1216,15 @@ function openSpeedSheet() {
 function openSleepSheet() {
   const cur = player.sleep;
   const opts = [
-    { k: 15, t: '15분' },
-    { k: 30, t: '30분' },
-    { k: 60, t: '60분' },
-    { k: 'track', t: '트랙 끝' },
-    { k: 'off', t: '해제' },
+    { k: 15, t: '15분' }, { k: 30, t: '30분' }, { k: 60, t: '60분' },
+    { k: 'track', t: '트랙 끝' }, { k: 'off', t: '해제' },
   ];
   const { el } = openSheet({
     title: '수면 타이머',
     desc: '정한 시간이 지나면 재생을 멈춰요.',
     body: `<div class="optlist">${opts.map((o) => {
       const on = o.k === 'off' ? !cur.mode : (o.k === 'track' ? cur.mode === 'track' : cur.mode === 'min' && cur.minutes === o.k);
-      return `<button class="opt ${on ? 'on' : ''}" data-k="${o.k}">${o.t}${on ? `<span class="tick">${icon('check')}</span>` : ''}</button>`;
+      return `<button type="button" class="opt ${on ? 'on' : ''}" data-k="${o.k}">${o.t}${on ? `<span class="tick">${icon('check')}</span>` : ''}</button>`;
     }).join('')}</div>`,
   });
   el.querySelectorAll('[data-k]').forEach((b) => {
@@ -795,103 +1232,83 @@ function openSleepSheet() {
       const k = b.dataset.k;
       player.setSleep(k === 'off' ? 0 : (k === 'track' ? 'track' : Number(k)));
       closeSheet();
-      toast(k === 'off' ? '수면 타이머를 해제했어요' : '수면 타이머를 걸었어요');
+      toast(k === 'off' ? '수면 타이머를 해제했어요' : `수면 타이머 · ${k === 'track' ? '트랙 끝' : k + '분'}`);
     };
   });
 }
 
-function saveSegmentSheet({ a, b }) {
-  const item = player?.current;
-  if (!item) return;
-  if (a == null) { toast('저장할 지점이 없어요.'); return; }
-  const stamp = fmtStamp({ a, b });
-  const { el } = openSheet({
-    title: b != null ? '구간 저장' : '타임스탬프 저장',
-    desc: `${stamp}<br>${esc(item.work.name)} · ${esc(item.track.name)}`,
-    body: `<div class="field"><label for="segMemo">대사 · 메모</label>
-      <textarea class="input" id="segMemo" placeholder="기억하고 싶은 대사나 장면을 적어 두세요"></textarea>
-      <p class="hint">${b != null ? '저장한 구간은 탭 한 번으로 A↔B 무한 반복돼요.' : '나중에 이 지점으로 바로 이동할 수 있어요.'}</p></div>`,
-    foot: `<button class="btn ghost" data-x="cancel">취소</button><button class="btn primary" data-x="save">저장</button>`,
-  });
-  setTimeout(() => el.querySelector('#segMemo')?.focus(), 80);
-  el.querySelector('[data-x="cancel"]').onclick = () => closeSheet();
-  el.querySelector('[data-x="save"]').onclick = () => {
-    const memo = el.querySelector('#segMemo').value.trim();
-    store.addSegment({
-      workId: item.work.id, workName: item.work.name, sourceId: item.source?.id || '',
-      trackId: item.track.id, trackName: item.track.name,
-      a: Math.max(0, a), b: b != null ? b : null, memo,
-    });
-    closeSheet();
-    toast('저장했어요. 북마크 탭에서 볼 수 있어요.');
-    updatePlayerUI();
-    if (view === 'bookmarks') renderView({ refresh: true });
-  };
+/* =========================================================
+   북마크 (NIJI VOICE v214 A안)
+   ========================================================= */
+function segmentById(id) { return store.data.segments.find((g) => g.id === id) || null; }
+
+function trackOfSeg(seg) {
+  const w = store.work(seg.workId);
+  return (w?.tracks || []).find((x) => x.id === seg.trackId) || null;
 }
 
-/* =========================================================
-   북마크
-   ========================================================= */
+function bmCardHTML(g) {
+  const t = trackOfSeg(g);
+  const trackName = t?.name || '트랙';
+  const sub = t?.sub ? ` · ${t.sub}` : '';
+  const hasQuote = !!(g.quote && g.quote.trim());
+  const hasMemo = !!(g.memo && g.memo.trim());
+  return `<article class="bm-card" data-act="seg-play" data-id="${g.id}" role="button" tabindex="0">
+    <header class="bm-card-head">
+      <span class="bm-track">${esc(trackName)}${sub ? `<span style="color:var(--faint);font-weight:520">${esc(sub)}</span>` : ''}</span>
+      <span class="bm-private">${icon('lock')}나만 보기</span>
+      <span class="bm-time">${esc(fmtStamp(g))}</span>
+    </header>
+    ${hasQuote ? `<blockquote class="bm-quote">${esc(g.quote)}</blockquote>` : ''}
+    ${hasMemo ? `<p class="bm-memo">${esc(g.memo)}</p>` : (!hasQuote ? `<p class="bm-memo" style="color:var(--muted);font-weight:520">메모 없음</p>` : '')}
+    <div class="bm-foot">
+      <span class="bm-kind ${g.b != null ? 'ab' : ''}">${icon(g.b != null ? 'repeat-one' : 'bookmark')}${g.b != null ? 'A↔B 무한 반복' : '지점으로 이동'}</span>
+      <span class="sp"></span>
+      <button class="bm-mini" type="button" data-act="seg-edit" data-id="${g.id}" aria-label="메모 수정">${icon('edit')}</button>
+      <button class="bm-mini del" type="button" data-act="seg-del" data-id="${g.id}" aria-label="구간 삭제">${icon('trash')}</button>
+    </div>
+  </article>`;
+}
+
 function renderBookmarks() {
   const el = $('#view-bookmarks');
   const segs = store.segments();
   if (!segs.length) {
     el.innerHTML = `
-      <div class="empty centered">
-        <div class="emoji">${icon('bookmark')}</div>
+      <div class="empty">
+        <div class="e-ico">${icon('bookmark')}</div>
         <h3>저장한 구간이 없어요</h3>
-        <p>재생 화면에서 A와 B를 잡고<br><b>+ 구간 저장</b>을 누르면<br>좋아하는 장면이 여기에 모여요.</p>
-        <button class="btn primary" data-act="go-library">${icon('library')} 보관함으로</button>
+        <p>재생 화면에서 A와 B를 잡고<br><b>구간 저장</b>을 누르면 좋아하는 장면이 여기에 모여요.</p>
+        <button class="btn primary" type="button" data-act="go-library">${icon('library')}보관함으로</button>
       </div>`;
     return;
   }
-
   const groups = new Map();
   for (const g of segs) {
-    if (!groups.has(g.workId)) {
-      groups.set(g.workId, {
-        workId: g.workId,
-        workName: g.workName || store.work(g.workId)?.name || '작품',
-        items: [],
-      });
+    const key = g.workId || 'unknown';
+    if (!groups.has(key)) {
+      const work = store.work(key);
+      groups.set(key, { workId: key, work, workName: work?.name || '작품', items: [] });
     }
-    groups.get(g.workId).items.push(g);
+    groups.get(key).items.push(g);
   }
   if (!bmSeeded) {
     for (const key of groups.keys()) bmOpen.add(key);
     bmSeeded = true;
   }
-
-  el.innerHTML = `<div style="height:6px"></div>` + Array.from(groups.values()).map((grp) => {
+  el.innerHTML = `<div class="bm-wrap">${Array.from(groups.values()).map((grp) => {
     const open = bmOpen.has(grp.workId);
-    const work = store.work(grp.workId) || { id: grp.workId, name: grp.workName };
-    return `
-      <div class="bm-group ${open ? 'open' : ''}">
-        <button class="bm-head" data-act="bm-toggle" data-id="${grp.workId}">
-          ${coverHTML(work)}
-          <span class="bh-main">
-            <b>${esc(grp.workName)}</b>
-            <small>구간 ${grp.items.length}개</small>
-          </span>
-          <span class="chev">${icon('chev-down')}</span>
-        </button>
-        <div class="bm-list">
-          ${grp.items.map((g) => `
-            <div class="bm-item" data-act="seg-play" data-id="${g.id}" role="button" tabindex="0">
-              <span class="bm-time">${esc(fmtStamp(g))}</span>
-              <span class="bm-body">
-                <b>${esc(g.trackName || '트랙')}</b>
-                ${g.memo ? `<p>${esc(g.memo)}</p>` : ''}
-              </span>
-              <button class="bm-del" data-act="seg-del" data-id="${g.id}" aria-label="구간 삭제">${icon('trash')}</button>
-            </div>`).join('')}
-        </div>
-      </div>`;
-  }).join('');
+    return `<div class="bm-group ${open ? 'open' : ''}">
+      <button class="bm-head" type="button" data-act="bm-toggle" data-id="${esc(grp.workId)}" aria-expanded="${open}">
+        ${coverHTML(grp.work || { name: grp.workName })}
+        <span class="bm-title"><b>${esc(grp.workName)}</b><small>구간 ${grp.items.length}개</small></span>
+        <span class="bm-chev">${icon('chev-down')}</span>
+      </button>
+      <div class="bm-body">${grp.items.map(bmCardHTML).join('')}</div>
+    </div>`;
+  }).join('')}</div>`;
   wireImgFallbacks(el);
 }
-
-function segmentById(id) { return store.data.segments.find((g) => g.id === id) || null; }
 
 async function playSavedSegment(seg) {
   if (!seg) return;
@@ -901,11 +1318,8 @@ async function playSavedSegment(seg) {
       if ((w.tracks || []).some((t) => t.id === seg.trackId)) { work = w; break; }
     }
   }
-  if (!work) {
-    toast('작품 정보를 찾을 수 없어요. 드라이브를 새로고침해 주세요.', { error: true });
-    return;
-  }
-  try { await ensureWorkTracks(work); } catch (e) { handleDriveError(e); return; }
+  if (!work) { toast('작품 정보를 찾을 수 없어요. 드라이브를 새로고침해 주세요.', { error: true }); return; }
+  try { if (!work.scannedAt || !(work.tracks || []).length) await ensureWorkTracks(work); } catch (e) { handleDriveError(e); return; }
   const idx = (work.tracks || []).findIndex((t) => t.id === seg.trackId);
   if (idx < 0) { toast('트랙을 찾을 수 없어요.', { error: true }); return; }
   await playWork(work, idx, { seekTo: seg.a, ab: seg.b != null ? { a: seg.a, b: seg.b } : null });
@@ -915,279 +1329,392 @@ async function playSavedSegment(seg) {
 async function deleteSegment(id) {
   const seg = segmentById(id);
   if (!seg) return;
+  const memo = (seg.memo || seg.quote || '').trim();
   const ok = await confirmSheet({
     title: '구간을 삭제할까요?',
-    message: `${fmtStamp(seg)}${seg.memo ? ' · ' + esc(seg.memo) : ''}`,
+    message: `${esc(fmtStamp(seg))}${memo ? ' · ' + esc(memo) : ''}`,
     ok: '삭제', danger: true,
   });
   if (!ok) return;
   store.removeSegment(id);
   toast('삭제했어요');
   updatePlayerUI();
-  renderView({ refresh: true });
+  if (view === 'bookmarks') renderView({ refresh: true });
+  if (view === 'queue') renderView({ refresh: true });
+}
+
+function editSegmentSheet(id) {
+  const seg = segmentById(id);
+  if (!seg) return;
+  const t = trackOfSeg(seg);
+  const { el } = openSheet({
+    title: '구간 메모',
+    desc: `${esc(t?.name || '트랙')} · ${esc(fmtStamp(seg))}`,
+    body: `<div class="field"><label for="segQuote">대사 인용</label><textarea class="input" id="segQuote" placeholder="기억하고 싶은 대사를 적어 두세요">${esc(seg.quote || '')}</textarea></div>
+      <div class="field"><label for="segMemo">내 메모</label><textarea class="input" id="segMemo" placeholder="그 장면의 느낌이나 메모">${esc(seg.memo || '')}</textarea></div>
+      <p class="hint">이 메모는 이 기기에만 저장돼요 · 나만 보기</p>`,
+    foot: `<button class="btn ghost" type="button" data-x="cancel">취소</button><button class="btn primary" type="button" data-x="save">저장</button>`,
+  });
+  el.querySelector('[data-x="cancel"]').onclick = () => closeSheet();
+  el.querySelector('[data-x="save"]').onclick = () => {
+    store.updateSegment(id, {
+      quote: el.querySelector('#segQuote').value.trim(),
+      memo: el.querySelector('#segMemo').value.trim(),
+    });
+    closeSheet();
+    toast('메모를 저장했어요');
+    updatePlayerUI();
+    if (view === 'bookmarks') renderView({ refresh: true });
+  };
 }
 
 /* =========================================================
    재생목록
    ========================================================= */
+function nowCard(cur) {
+  return `<div class="now-card">
+    ${coverHTML(cur.work)}
+    <span class="nc-main"><b>${esc(cur.track.name)}</b><small>${esc(cur.work.name)}</small></span>
+    <button class="nc-play" type="button" data-act="toggle-play" aria-label="${player.playing ? '일시정지' : '재생'}">${icon(player.playing ? 'pause' : 'play')}</button>
+  </div>`;
+}
+
 function renderQueue() {
   const el = $('#view-queue');
   const cur = player?.current;
+  const q = player?.queue || [];
   const recent = recentItems();
-  if (!cur && !recent.length) {
+  if (!cur && !q.length && !recent.length) {
     el.innerHTML = `
-      <div class="empty centered">
-        <div class="emoji">${icon('list')}</div>
+      <div class="empty">
+        <div class="e-ico">${icon('list')}</div>
         <h3>재생목록이 비어 있어요</h3>
-        <p>보관함에서 작품을 열고 트랙을 누르면<br>여기에 재생 순서가 쌓여요.</p>
-        <button class="btn primary" data-act="go-library">${icon('library')} 보관함으로</button>
+        <p>보관함에서 작품을 열고 트랙을 누르면 바로 재생되고,<br>트랙 옆 + 버튼으로 여기에 담을 수 있어요.</p>
+        <button class="btn primary" type="button" data-act="go-library">${icon('library')}보관함으로</button>
       </div>`;
     return;
   }
-
-  const upNext = cur ? player.queue.slice(player.index + 1) : [];
-  el.innerHTML = `
-    ${cur ? `
-      <div class="section-head"><h2>지금 재생</h2><span class="count">${player.index + 1} / ${player.queue.length}</span></div>
-      <div class="section" style="padding:0 12px 6px">
-        <div class="qrow now">
-          ${coverHTML(cur.work, '')}
-          <span class="qmain"><b>${esc(cur.track.name)}</b><small>${esc(cur.work.name)}</small></span>
-          <button class="qplay" data-act="toggle-play" aria-label="재생/일시정지">${icon(player.playing ? 'pause' : 'play')}</button>
-        </div>
-      </div>` : ''}
-    ${upNext.length ? `
-      <div class="section-head"><h2>다음 순서</h2><span class="count">${upNext.length}곡</span></div>
-      <div class="section" style="padding:0 12px">
-        ${upNext.map((it, i) => `
-          <button class="qrow" data-act="queue-jump" data-index="${player.index + 1 + i}">
-            <span class="qidx">${player.index + 2 + i}</span>
-            <span class="qmain"><b>${esc(it.track.name)}</b><small>${esc(it.work.name)}</small></span>
-            <span class="qtime">${it.track.duration ? fmtTime(it.track.duration) : ''}</span>
-          </button>`).join('')}
-      </div>` : ''}
-    ${recent.length ? `
-      <div class="section-head"><h2>최근 들은 작품</h2><button class="count" data-act="rec-clear">기록 지우기</button></div>
-      <div class="section" style="padding:0 12px 10px">
-        ${recent.map(({ work, track }) => {
-          const p = store.position(track.id);
-          const d = track.duration || p?.d || 0;
-          const pct = d ? Math.round((p?.t || 0) / d * 100) : 0;
-          return `
-            <button class="qrow" data-act="resume" data-wid="${work.id}" data-tid="${track.id}">
-              <span class="qidx">${pct ? pct + '%' : '•'}</span>
-              <span class="qmain"><b>${esc(track.name)}</b><small>${esc(work.name)}</small></span>
-              <span class="qtime">${fmtTime(p?.t || 0)}${d ? ' / ' + fmtTime(d) : ''}</span>
-            </button>`;
-        }).join('')}
-      </div>` : ''}
-  `;
+  let html = '';
+  if (cur) {
+    html += `<div class="sec-head"><h2>지금 재생</h2><span class="count">${player.index + 1} / ${q.length}</span></div>${nowCard(cur)}`;
+  }
+  if (q.length) {
+    html += `<div class="sec-head"><h2>재생목록</h2><button class="link" type="button" data-act="queue-clear">비우기</button></div>
+      <div class="q-list">${q.map((it, i) => `
+        <div class="q-row" data-act="queue-jump" data-index="${i}" role="button" tabindex="0">
+          <span class="q-idx ${i === player.index ? 'on' : ''}">${i === player.index ? '<span class="q-dot"></span>' : i + 1}</span>
+          <span class="q-main"><b>${esc(it.track.name)}</b><small>${esc(it.work.name)}</small></span>
+          <span class="q-time">${it.track.duration ? fmtTime(it.track.duration) : ''}</span>
+          <button class="q-x" type="button" data-act="queue-remove" data-index="${i}" aria-label="재생목록에서 빼기">${icon('close')}</button>
+        </div>`).join('')}</div>`;
+  }
+  if (recent.length) {
+    html += `<div class="sec-head"><h2>최근 들은 작품</h2><button class="link" type="button" data-act="rec-clear">기록 지우기</button></div>
+      <div class="q-list">${recent.map(({ work, track }) => {
+        const p = store.position(track.id);
+        const d = track.duration || p?.d || 0;
+        const pct = d ? Math.round(Math.min(1, (p?.t || 0) / d) * 100) : 0;
+        return `<button class="q-row" type="button" data-act="resume" data-wid="${work.id}" data-tid="${track.id}">
+          <span class="q-idx">${pct ? pct + '%' : '–'}</span>
+          <span class="q-main"><b>${esc(track.name)}</b><small>${esc(work.name)} · ${fmtTime(p?.t || 0)}${d ? ' / ' + fmtTime(d) : ''}</small></span>
+          <span class="q-time">${d ? fmtTime(Math.max(0, d - (p?.t || 0))) : ''}</span>
+        </button>`;
+      }).join('')}</div>`;
+  }
+  el.innerHTML = html;
   wireImgFallbacks(el);
 }
 
 /* =========================================================
-   드라이브
+   설정
    ========================================================= */
-function renderDrive() {
-  const el = $('#view-drive');
+function srcItemHTML(s) {
+  const works = realStore.worksOf(s.id);
+  const needKey = s.kind === 'public' && !s.apiKey;
+  const badge = s.kind === 'public'
+    ? (needKey ? '<span class="pill warn">API 키 필요</span>' : '<span class="pill">공개 폴더</span>')
+    : (s.error ? '<span class="pill warn">확인 필요</span>' : `<span class="pill accent">${esc(s.email || '구글 계정')}</span>`);
+  const last = s.lastSync ? `${timeAgo(s.lastSync)} 동기화` : '동기화 전';
+  return `<div class="src-item">
+    <div class="src-top">
+      <span class="src-ico">${icon('drive')}</span>
+      <span class="src-main"><b>${esc(s.label)}</b><small>${s.kind === 'public' ? 'API 키 연결' : esc(s.email || '구글 계정')} · ${esc((s.folderId || '').slice(0, 10))}…</small></span>
+      ${badge}
+    </div>
+    <div class="src-sub">
+      <span class="stat">작품 <b>${works.length}</b>개 · ${esc(last)}${s.error ? ` · <span style="color:var(--danger)">${esc(String(s.error).slice(0, 48))}</span>` : ''}</span>
+      <span class="acts">
+        <button class="mini-btn" type="button" data-act="src-refresh" data-id="${s.id}" aria-label="새로고침">${icon('refresh')}</button>
+        ${s.kind === 'oauth' ? `<button class="mini-btn" type="button" data-act="src-reconnect" data-id="${s.id}" aria-label="다시 연결">${icon('link')}</button>` : ''}
+        ${needKey ? `<button class="mini-btn" type="button" data-act="src-key" data-id="${s.id}" aria-label="API 키 입력">${icon('link')}</button>` : ''}
+        <button class="mini-btn" type="button" data-act="src-rename" data-id="${s.id}" aria-label="이름 변경">${icon('edit')}</button>
+        <button class="mini-btn" type="button" data-act="src-remove" data-id="${s.id}" aria-label="연결 해제">${icon('trash')}</button>
+      </span>
+    </div>
+  </div>`;
+}
+
+function renderSettings() {
+  const el = $('#view-settings');
+  const s = settings();
+  const sources = realStore.sources;
+  const kb = Math.max(1, Math.round(realStore.usageBytes() / 1024));
+  const srcHTML = sources.length
+    ? sources.map(srcItemHTML).join('')
+    : `<p class="hint" style="padding:12px 0 12px">아직 연결된 드라이브가 없어요. 아래에서 계정을 연결하거나 공개 폴더를 붙여 보세요.</p>`;
+
   el.innerHTML = `
-    <div class="drive-note">
-      <b>작품이 든 폴더를 연결하세요.</b><br>
-      내 구글 계정으로 여러 개를 동시에, 또는 <span class="mini-dot">공개 링크 + API 키</span>로 로그인 없이 연결할 수 있어요.
-      읽기 전용 권한만 쓰고, 폴더 ID와 토큰은 이 기기에만 저장돼요.
-    </div>
-    <div id="srcList"></div>
-    <div class="addrow">
-      <button class="btn primary" data-act="add-oauth">${icon('plus')} 계정 연결</button>
-      <button class="btn" data-act="add-public">${icon('link')} 공개 폴더</button>
-    </div>
-    <div style="height:10px"></div>`;
-
-  const list = $('#srcList');
-  if (!store.sources.length) {
-    list.innerHTML = `<div class="empty" style="padding:26px 30px 30px">
-      <div class="emoji">${icon('drive')}</div>
-      <h3>연결된 드라이브가 없어요</h3>
-      <p>폴더 링크를 붙여넣으면 작품 목록을 읽어 와요.</p>
-    </div>`;
-    return;
-  }
-
-  list.innerHTML = store.sources.map((s) => {
-    const works = store.worksOf(s.id);
-    const last = s.lastSync ? timeAgo(s.lastSync) : '아직 동기화 전';
-    const expired = s.kind === 'oauth' && !(s.token && Date.now() < s.expiresAt);
-    const needKey = s.kind === 'public' && !s.apiKey;
-    const badge = s.kind === 'public'
-      ? (needKey ? '<span class="badge warn">API 키 필요</span>' : '<span class="badge">공개 폴더</span>')
-      : `<span class="badge acct">${esc(s.email || '계정')}</span>`;
-    return `
-      <div class="srcitem">
-        <div class="top">
-          <span class="src-ico">${icon('drive')}</span>
-          <span class="s-main">
-            <b>${esc(s.label)}</b>
-            <small>${s.kind === 'public' ? 'API 키 연결' : esc(s.email || '구글 계정')} · ${esc((s.folderId || '').slice(0, 10))}…</small>
-          </span>
-          ${expired ? '<span class="badge warn">재연결 필요</span>' : ''}
+    <div class="set-group">
+      <h2 class="set-label">드라이브</h2>
+      <div class="set-card flush">
+        ${srcHTML}
+        <div class="add-row">
+          <button class="btn primary" type="button" data-act="add-oauth">${icon('plus')}계정 연결</button>
+          <button class="btn glass" type="button" data-act="add-public">${icon('link')}공개 폴더 · API 키</button>
         </div>
-        <div class="row2">
-          <span class="stat">${badge} <b>${works.length}</b>개 작품 · ${last}</span>
-          <span class="acts">
-            <button class="icon-btn" data-act="src-refresh" data-id="${s.id}" aria-label="새로고침">${icon('refresh')}</button>
-            ${s.kind === 'oauth' ? `<button class="icon-btn" data-act="src-reconnect" data-id="${s.id}" aria-label="다시 연결">${icon('link')}</button>` : ''}
-            ${needKey ? `<button class="icon-btn" data-act="src-key" data-id="${s.id}" aria-label="API 키 입력">${icon('link')}</button>` : ''}
-            <button class="icon-btn" data-act="src-rename" data-id="${s.id}" aria-label="이름 변경">${icon('edit')}</button>
-            <button class="icon-btn" data-act="src-remove" data-id="${s.id}" aria-label="연결 해제">${icon('trash')}</button>
-          </span>
+        <p class="hint" style="padding:2px 0 12px">여러 드라이브를 동시에 연결할 수 있어요. 구글 드라이브는 읽기 전용으로만 접근하고, 폴더 ID와 토큰은 이 기기에만 저장돼요.</p>
+      </div>
+    </div>
+
+    <div class="set-group">
+      <h2 class="set-label">재생</h2>
+      <div class="set-card">
+        <div class="setrow">
+          <div class="sl"><b>건너뛰기 간격</b><small>플레이어의 앞뒤 이동 버튼</small></div>
+          <div class="sr"><div class="seg">${[10, 15, 30, 60].map((n) => `<button type="button" data-act="skip" data-v="${n}" class="${Number(s.skipSec) === n ? 'on' : ''}">${n}초</button>`).join('')}</div></div>
         </div>
-      </div>`;
-  }).join('');
-}
-
-function timeAgo(ts) {
-  const diff = Date.now() - ts;
-  if (diff < 60_000) return '방금 동기화';
-  if (diff < 3600_000) return `${Math.floor(diff / 60_000)}분 전`;
-  if (diff < 86400_000) return `${Math.floor(diff / 3600_000)}시간 전`;
-  return `${Math.floor(diff / 86400_000)}일 전`;
-}
-
-/* ---------- connect ---------- */
-function addSourceSheet(prefill = {}) {
-  const hasKey = !!prefill.apiKey;
-  const editId = prefill.editId || '';
-  let kind = prefill.kind || (hasKey ? 'public' : 'oauth');
-  const { el } = openSheet({
-    title: editId ? 'API 키 입력' : '드라이브 연결',
-    desc: editId
-      ? '백업에서 복원한 공개 폴더예요. 읽으려면 Google API 키를 다시 넣어 주세요.'
-      : '오디오 드라마가 든 폴더를 연결해요. 폴더 링크를 그대로 붙여넣어도 돼요.',
-    body: `
-      ${editId ? '' : `<div class="seg-tabs" id="kindTabs" style="margin-bottom:14px">
-        <button data-kind="oauth" class="${kind === 'oauth' ? 'on' : ''}">내 Google 계정</button>
-        <button data-kind="public" class="${kind === 'public' ? 'on' : ''}">공개 폴더 · API 키</button>
-      </div>`}
-      <div class="field">
-        <label for="srcLabel">이름</label>
-        <input class="input" id="srcLabel" placeholder="예: 유실 시리즈" value="${esc(prefill.label || '')}" />
+        <div class="setrow">
+          <div class="sl"><b>앨범아트</b><small>끄면 목록과 재생 화면에서 표지를 숨겨요</small></div>
+          <div class="sr"><button class="switch ${s.artHidden ? '' : 'on'}" type="button" role="switch" aria-checked="${!s.artHidden}" aria-label="앨범아트 표시" data-act="settings-art"></button></div>
+        </div>
       </div>
-      <div class="field">
-        <label for="srcFolder">폴더 링크 또는 ID</label>
-        <input class="input" id="srcFolder" placeholder="https://drive.google.com/drive/folders/…" value="${esc(prefill.folderId || '')}" autocapitalize="off" spellcheck="false" ${editId ? 'readonly' : ''} />
+    </div>
+
+    <div class="set-group">
+      <h2 class="set-label">화면</h2>
+      <div class="set-card">
+        <div class="setrow">
+          <div class="sl"><b>테마</b><small>기기 설정을 따라가거나 직접 고릅니다</small></div>
+          <div class="sr"><div class="seg">${[['system', '자동'], ['light', '라이트'], ['dark', '다크']].map(([k, l]) => `<button type="button" data-act="theme" data-v="${k}" class="${s.theme === k ? 'on' : ''}">${l}</button>`).join('')}</div></div>
+        </div>
       </div>
-      <div class="field" id="keyField" ${kind === 'public' ? '' : 'hidden'}>
-        <label for="srcKey">Google API 키</label>
-        <input class="input" id="srcKey" placeholder="AIza…" value="${esc(prefill.apiKey || '')}" autocomplete="off" spellcheck="false" />
-        <p class="hint">링크 공유된 폴더를 로그인 없이 읽을 때 써요. Google Cloud 콘솔에서 Drive API 키를 만들 수 있어요.</p>
+    </div>
+
+    <div class="set-group">
+      <h2 class="set-label">오프라인 캐시</h2>
+      <div class="set-card">
+        <div class="setrow">
+          <div class="sl"><b>재생 자동 캐시</b><small id="cacheStat">한 번 들은 트랙을 이 기기에 저장해요</small></div>
+          <div class="sr"><button class="btn ghost sm" type="button" data-act="cache-clear">비우기</button></div>
+        </div>
       </div>
-      <p class="hint" id="connHint">${kind === 'public' ? '공개 링크로 공유된 폴더만 읽을 수 있어요.' : '계정 연결은 읽기 전용(drive.readonly) 권한만 요청해요.'}</p>
-    `,
-    foot: `<button class="btn ghost" data-x="cancel">취소</button><button class="btn primary" data-x="add">${editId ? '저장' : '연결하기'}</button>`,
-  });
+    </div>
 
-  const labelEl = el.querySelector('#srcLabel');
-  const folderEl = el.querySelector('#srcFolder');
-  const keyEl = el.querySelector('#srcKey');
-  const keyField = el.querySelector('#keyField');
-  const hint = el.querySelector('#connHint');
-  const tabs = el.querySelectorAll('[data-kind]');
-  tabs.forEach((b) => {
-    b.onclick = () => {
-      kind = b.dataset.kind;
-      tabs.forEach((x) => x.classList.toggle('on', x === b));
-      keyField.hidden = kind !== 'public';
-      hint.textContent = kind === 'public'
-        ? '공개 링크로 공유된 폴더만 읽을 수 있어요.'
-        : '계정 연결은 읽기 전용(drive.readonly) 권한만 요청해요.';
-    };
-  });
+    <div class="set-group">
+      <h2 class="set-label">샘플 미리보기</h2>
+      <div class="set-card">
+        <div class="setrow">
+          <div class="sl"><b>샘플 작품으로 둘러보기</b><small>드라이브를 연결하기 전에 앱의 모습을 볼 수 있어요</small></div>
+          <div class="sr"><button class="btn ${sampleMode ? 'soft' : 'glass'} sm" type="button" data-act="sample-toggle">${sampleMode ? '끄기' : '체험하기'}</button></div>
+        </div>
+      </div>
+    </div>
 
-  const addBtn = el.querySelector('[data-x="add"]');
-  el.querySelector('[data-x="cancel"]').onclick = () => closeSheet();
-  addBtn.onclick = async () => {
-    const folderId = extractFolderId(folderEl.value);
-    const label = labelEl.value.trim();
-    const apiKey = keyEl.value.trim();
-    if (!folderId) { toast('폴더 링크나 ID를 확인해 주세요.', { error: true }); folderEl.focus(); return; }
-    if (kind === 'public' && !apiKey) { toast('API 키를 입력해 주세요.', { error: true }); keyEl.focus(); return; }
-    if (editId) {
-      setBusy(addBtn, true, '키 확인 중…');
-      const existing = store.source(editId);
-      if (!existing) { setBusy(addBtn, false); toast('연결 정보를 찾지 못했어요.', { error: true }); return; }
-      try {
-        const probe = { id: editId, kind: 'public', apiKey, folderId: existing.folderId };
-        await drive.listFolder(probe, existing.folderId);
-        store.updateSource(editId, { apiKey, label: label || existing.label, error: '' });
-        closeSheet();
-        toast('키를 저장했어요. 작품을 읽어 오는 중…');
-        scanSource(store.source(editId), { force: true });
-      } catch (err) {
-        handleDriveError(err);
-        setBusy(addBtn, false);
-      }
-      return;
-    }
-    if (store.sources.some((s) => s.folderId === folderId)) {
-      toast('이미 연결된 폴더예요.');
-      closeSheet();
-      return;
-    }
-    setBusy(addBtn, true, kind === 'oauth' ? '계정 확인 중…' : '폴더 확인 중…');
-    try {
-      await connectSource({ kind, label, folderId, apiKey });
-      closeSheet();
-      setView('drive');
-      toast('연결했어요. 작품을 읽어 오는 중…');
-    } catch (e) {
-      handleDriveError(e);
-      setBusy(addBtn, false);
-    }
-  };
-  if (prefill.auto) setTimeout(() => { if (!folderEl.value) folderEl.focus(); }, 100);
-}
+    <div class="set-group">
+      <h2 class="set-label">백업 · 복원</h2>
+      <div class="set-card">
+        <div class="setrow">
+          <div class="sl"><b>내보내기</b><small>북마크·구간·재생 위치를 JSON으로 (토큰·API 키는 빠져요)</small></div>
+          <div class="sr"><button class="btn ghost sm" type="button" data-act="export">${icon('download')}JSON</button></div>
+        </div>
+        <div class="setrow">
+          <div class="sl"><b>불러오기</b><small>백업 파일을 합치거나 덮어쓰기</small></div>
+          <div class="sr"><button class="btn ghost sm" type="button" data-act="import">${icon('upload')}가져오기</button></div>
+        </div>
+      </div>
+    </div>
 
-async function connectSource({ kind, label, folderId, apiKey }) {
-  if (kind === 'public') {
-    const tmp = { id: 'tmp_' + Date.now(), kind: 'public', apiKey, folderId };
-    const children = await drive.listFolder(tmp, folderId);
-    if (!children.length) throw new DriveError('폴더가 비어 있어요. 폴더 ID를 확인해 주세요.');
-    const source = store.addSource({ kind: 'public', label: label || '공개 폴더', folderId, apiKey });
-    await scanSource(source);
-    return source;
-  }
-  const acct = await drive.connectAccount();
-  const source = store.addSource({
-    kind: 'oauth', label: label || '내 드라이브', folderId,
-    token: acct.token, expiresAt: acct.expiresAt, email: acct.email, name: acct.name,
+    <div class="set-group">
+      <h2 class="set-label">앱</h2>
+      <div class="set-card">
+        <div class="setrow">
+          <div class="sl"><b>외부 링크로 열기</b><small>사파리 같은 브라우저에서 새 창으로 열어요</small></div>
+          <div class="sr"><a class="btn ghost sm" href="${esc(safeUrl(appPageUrl()))}" target="_blank" rel="noopener noreferrer" style="text-decoration:none">${icon('external')}열기</a></div>
+        </div>
+        <div class="setrow">
+          <div class="sl"><b>앱 링크 복사</b><small>주소를 복사해 붙여넣어요</small></div>
+          <div class="sr"><button class="btn ghost sm" type="button" data-act="copy-link">${icon('copy')}복사</button></div>
+        </div>
+        <div class="setrow">
+          <div class="sl"><b>저장 공간</b><small>이 기기에만 저장돼요 · ${kb}KB</small></div>
+          <div class="sr"><button class="btn ghost sm" type="button" data-act="reset" style="color:var(--danger)">초기화</button></div>
+        </div>
+      </div>
+    </div>
+    <p class="app-about">DRAMA BOX ${APP_VERSION} · 기록은 서버로 보내지 않아요.<br>구글 드라이브는 읽기 전용으로만 접근해요.</p>`;
+
+  Cache.cacheStats().then((st) => {
+    const n = $('#cacheStat');
+    if (n) n.textContent = st.count ? `${st.count}개 · ${fmtBytes(st.bytes)} 저장됨` : '한 번 들은 트랙을 이 기기에 저장해요';
   });
-  try {
-    const children = await drive.listFolder(source, folderId);
-    if (!children.length) throw new DriveError('폴더가 비어 있어요. 폴더 ID를 확인해 주세요.');
-  } catch (e) {
-    store.removeSource(source.id);
-    throw e;
-  }
-  drive.pushToken(source);
-  await scanSource(source);
-  return source;
 }
 
 /* =========================================================
-   드라이브 읽기
+   빠른 검색 (cmdk 스타일)
+   ========================================================= */
+function segItem(seg) {
+  const w = store.work(seg.workId);
+  const t = (w?.tracks || []).find((x) => x.id === seg.trackId);
+  const title = (seg.memo && seg.memo.trim()) || (seg.quote && seg.quote.trim()) || '메모 없는 구간';
+  const sub = [w?.name, t?.name, fmtStamp(seg)].filter(Boolean).join(' · ');
+  return { type: 'seg', seg, title, sub };
+}
+
+function buildCmdResults(term) {
+  const out = [];
+  const works = activeWorks();
+  const segs = store.segments();
+  const match = (s) => String(s || '').toLowerCase().includes(term);
+  if (!term) {
+    const rw = recentWorks(4);
+    if (rw.length) out.push({ label: '최근 들은 작품', items: rw.map((w) => ({ type: 'work', work: w, title: w.name, sub: workMeta(w) })) });
+    const rs = segs.slice(0, 3).map(segItem);
+    if (rs.length) out.push({ label: '최근 구간', items: rs });
+    const rest = works.filter((w) => !rw.some((x) => x.id === w.id)).slice(0, 4);
+    if (rest.length) out.push({ label: '작품', items: rest.map((w) => ({ type: 'work', work: w, title: w.name, sub: workMeta(w) })) });
+    return out;
+  }
+  const wItems = works.filter((w) => match(w.name)).slice(0, 6).map((w) => ({ type: 'work', work: w, title: w.name, sub: workMeta(w) }));
+  if (wItems.length) out.push({ label: '작품', items: wItems });
+  const tItems = [];
+  for (const w of works) {
+    for (const t of (w.tracks || [])) {
+      if (tItems.length >= 8) break;
+      if (match(t.name) || match(w.name)) {
+        tItems.push({ type: 'track', work: w, track: t, title: t.name, sub: `${w.name}${t.sub ? ' · ' + t.sub : ''}${t.duration ? ' · ' + fmtTime(t.duration) : ''}` });
+      }
+    }
+    if (tItems.length >= 8) break;
+  }
+  if (tItems.length) out.push({ label: '트랙', items: tItems });
+  const sItems = segs.map(segItem).filter((it) => match(it.seg.memo) || match(it.seg.quote) || match(it.title) || match(it.sub)).slice(0, 8);
+  if (sItems.length) out.push({ label: '대사 메모', items: sItems });
+  return out;
+}
+
+function hi(text, term) {
+  const s = String(text || '');
+  if (!term) return esc(s);
+  const i = s.toLowerCase().indexOf(term);
+  if (i < 0) return esc(s);
+  return esc(s.slice(0, i)) + '<mark>' + esc(s.slice(i, i + term.length)) + '</mark>' + esc(s.slice(i + term.length));
+}
+
+function cmdItemHTML(it, idx, term) {
+  let ico = '';
+  if (it.type === 'work') ico = `<span class="cmd-ico">${coverHTML(it.work)}</span>`;
+  else if (it.type === 'track') ico = `<span class="cmd-ico">${icon('headphone')}</span>`;
+  else ico = `<span class="cmd-ico">${icon('quote')}</span>`;
+  return `<button class="cmd-item ${idx === cmdSel ? 'sel' : ''}" type="button" role="option" aria-selected="${idx === cmdSel}" data-idx="${idx}">
+    ${ico}
+    <span class="cmd-main"><b>${hi(it.title, term)}</b><small>${hi(it.sub, term)}</small></span>
+    <span class="cmd-go">${icon('chev-right')}</span>
+  </button>`;
+}
+
+function renderCmd() {
+  const list = $('#cmdList');
+  if (!list) return;
+  const term = cmdQuery.trim().toLowerCase();
+  const groups = buildCmdResults(term);
+  cmdItems = [];
+  if (!groups.length) {
+    list.innerHTML = `<div class="cmd-empty">${term ? `‘${esc(cmdQuery.trim())}’에 해당하는 결과가 없어요.<br>다른 이름이나 대사로 찾아보세요.` : '작품을 연결하거나 샘플 미리보기를 켜면 여기서 검색할 수 있어요.'}</div>`;
+    return;
+  }
+  let idx = 0;
+  let html = '';
+  for (const g of groups) {
+    html += `<div class="cmd-label">${esc(g.label)}</div>`;
+    for (const it of g.items) {
+      cmdItems.push(it);
+      html += cmdItemHTML(it, idx, term);
+      idx += 1;
+    }
+  }
+  list.innerHTML = html;
+  cmdSel = Math.max(0, Math.min(cmdSel, cmdItems.length - 1));
+  paintCmdSel(false);
+}
+
+function paintCmdSel(scroll = true) {
+  const list = $('#cmdList');
+  if (!list) return;
+  $$('.cmd-item', list).forEach((el, i) => {
+    const on = i === cmdSel;
+    el.classList.toggle('sel', on);
+    el.setAttribute('aria-selected', String(on));
+  });
+  if (scroll) {
+    const sel = list.querySelector('.cmd-item.sel');
+    if (sel) sel.scrollIntoView({ block: 'nearest' });
+  }
+}
+
+function moveCmd(dir) {
+  if (!cmdItems.length) return;
+  cmdSel = (cmdSel + dir + cmdItems.length) % cmdItems.length;
+  paintCmdSel(true);
+}
+
+function chooseCmd(it) {
+  if (!it) return;
+  if (it.type === 'work') { closeSearch(); openWorkScreen(it.work.id); }
+  else if (it.type === 'track') { closeSearch(); playTrackOnly(it.work, it.track.id); }
+  else if (it.type === 'seg') { closeSearch(); playSavedSegment(it.seg); }
+}
+
+function openSearch() {
+  if (cmdOpen) return;
+  cmdOpen = true;
+  cmdQuery = '';
+  cmdSel = 0;
+  const el = $('#cmdk');
+  el.hidden = false;
+  renderCmd();
+  requestAnimationFrame(() => requestAnimationFrame(() => el.classList.add('open')));
+  const input = $('#cmdInput');
+  input.value = '';
+  setTimeout(() => { try { input.focus({ preventScroll: true }); } catch {} }, 60);
+}
+
+function closeSearch(fromHistory = false) {
+  if (!cmdOpen) return;
+  cmdOpen = false;
+  const el = $('#cmdk');
+  el.classList.remove('open');
+  setTimeout(() => { if (!cmdOpen) el.hidden = true; }, 240);
+  if (!fromHistory && history.state?.dramabox === 'search') {
+    closingUI = true;
+    try { history.back(); } catch {}
+  }
+}
+
+/* =========================================================
+   드라이브 읽기 (실제 저장소 realStore 사용)
    ========================================================= */
 async function scanSource(source, { force = false } = {}) {
   if (!source || scanning.has(source.id)) return;
   scanning.add(source.id);
-  if (view === 'library') renderTopbar();
-  if (view === 'drive') renderDrive();
+  renderTopbar();
+  if (view === 'settings') renderSettings();
   try {
     const children = await drive.listFolder(source, source.folderId);
     const folders = children.filter(isFolder).sort((a, b) => nat(a.name, b.name));
     const keep = new Set();
     folders.forEach((f, i) => {
-      const prev = store.work(f.id);
-      store.upsertWork({
+      const prev = realStore.work(f.id);
+      realStore.upsertWork({
         id: f.id,
         sourceId: source.id,
         name: (f.name || '').trim(),
@@ -1199,21 +1726,21 @@ async function scanSource(source, { force = false } = {}) {
       });
       keep.add(f.id);
     });
-    store.pruneWorks(source.id, keep);
-    store.updateSource(source.id, { lastSync: Date.now(), error: '' });
-    store.save();
+    realStore.pruneWorks(source.id, keep);
+    realStore.updateSource(source.id, { lastSync: Date.now(), error: '' });
+    realStore.save();
     scheduleRefresh();
-    if (view === 'drive') scheduleRefresh();
-    scanWorksInBackground(store.worksOf(source.id), { force }).catch(() => {});
+    scanWorksInBackground(realStore.worksOf(source.id), { force }).catch(() => {});
   } catch (e) {
-    store.updateSource(source.id, { error: e.message || '연결 오류' });
-    store.save();
+    realStore.updateSource(source.id, { error: e.message || '연결 오류' });
+    realStore.save();
     handleDriveError(e);
     scheduleRefresh();
   } finally {
     scanning.delete(source.id);
-    if (view === 'library') scheduleRefresh();
-    if (view === 'drive') renderDrive();
+    renderTopbar();
+    scheduleRefresh();
+    if (view === 'settings') renderSettings();
   }
 }
 
@@ -1249,7 +1776,7 @@ function ensureWorkTracks(work, { force = false } = {}) {
 async function scanWork(work, { force = false } = {}) {
   if (!work) return null;
   if (work.scannedAt && !force) return work;
-  const source = store.source(work.sourceId);
+  const source = realStore.source(work.sourceId);
   if (!source) throw new DriveError('드라이브 연결이 없어요.');
   const prevDur = new Map((work.tracks || []).map((t) => [t.id, t.duration]));
   const children = await drive.listFolder(source, work.folderId);
@@ -1276,32 +1803,181 @@ async function scanWork(work, { force = false } = {}) {
     kids.filter(isAudio).sort((a, b) => nat(a.name, b.name)).forEach((f) => tracks.push(pick(f, sf.name)));
   }
 
-  store.updateWork(work.id, { tracks, scannedAt: Date.now(), folderCount: subs.length, coverId: coverId || null });
-  store.save();
-  return store.work(work.id);
+  realStore.updateWork(work.id, { tracks, scannedAt: Date.now(), folderCount: subs.length, coverId: coverId || null });
+  realStore.save();
+  return realStore.work(work.id);
 }
 
 function handleDriveError(e) {
-  if (e instanceof NeedsAuth) { toast(e.message || '다시 연결해 주세요.', { error: true, ms: 3200 }); if (view === 'drive') renderDrive(); return; }
+  if (e instanceof NeedsAuth) { toast(e.message || '다시 연결해 주세요.', { error: true, ms: 3200 }); return; }
   if (e instanceof DriveError) { toast(e.message, { error: true, ms: 3200 }); return; }
   console.warn(e);
   toast('드라이브를 읽지 못했어요. 잠시 후 다시 시도해 주세요.', { error: true });
 }
 
-/* =========================================================
-   설정
-   ========================================================= */
-/** 이 앱의 주소 — 해시(#/work/…)는 빼고 사이트 주소만 */
-function appPageUrl() {
-  return location.origin + location.pathname;
+/* ---------- 드라이브 연결 ---------- */
+function addSourceSheet(prefill = {}) {
+  const hasKey = !!prefill.apiKey;
+  const editId = prefill.editId || '';
+  let kind = prefill.kind || (hasKey ? 'public' : 'oauth');
+  const { el } = openSheet({
+    title: editId ? 'API 키 입력' : '드라이브 연결',
+    desc: editId
+      ? '백업에서 복원한 공개 폴더예요. 읽으려면 Google API 키를 다시 넣어 주세요.'
+      : '오디오 드라마가 든 구글 드라이브 폴더를 연결해요. 폴더 링크를 그대로 붙여넣어도 돼요.',
+    body: `
+      ${editId ? '' : `<div class="seg-tabs" id="kindTabs" style="margin-bottom:14px">
+        <button type="button" data-kind="oauth" class="${kind === 'oauth' ? 'on' : ''}">내 Google 계정</button>
+        <button type="button" data-kind="public" class="${kind === 'public' ? 'on' : ''}">공개 폴더 · API 키</button>
+      </div>`}
+      <div class="field">
+        <label for="srcLabel">이름</label>
+        <input class="input" id="srcLabel" placeholder="예: 01. 드씨" value="${esc(prefill.label || '')}" />
+      </div>
+      <div class="field">
+        <label for="srcFolder">폴더 링크 또는 ID</label>
+        <input class="input" id="srcFolder" placeholder="https://drive.google.com/drive/folders/…" value="${esc(prefill.folderId || '')}" autocapitalize="off" spellcheck="false" ${editId ? 'readonly' : ''} />
+      </div>
+      <div class="field" id="keyField" ${kind === 'public' ? '' : 'hidden'}>
+        <label for="srcKey">Google API 키</label>
+        <input class="input" id="srcKey" placeholder="AIza…" value="${esc(prefill.apiKey || '')}" autocomplete="off" spellcheck="false" />
+        <p class="hint">링크 공유된 폴더를 로그인 없이 읽을 때 써요. Google Cloud 콘솔에서 Drive API 키를 만들 수 있어요.</p>
+      </div>
+      <p class="hint" id="connHint">${kind === 'public' ? '공개 링크로 공유된 폴더만 읽을 수 있어요.' : '계정 연결은 읽기 전용(drive.readonly) 권한만 요청해요.'}</p>
+    `,
+    foot: `<button class="btn ghost" type="button" data-x="cancel">취소</button><button class="btn primary" type="button" data-x="add">${editId ? '저장' : '연결하기'}</button>`,
+  });
+
+  const labelEl = el.querySelector('#srcLabel');
+  const folderEl = el.querySelector('#srcFolder');
+  const keyEl = el.querySelector('#srcKey');
+  const keyField = el.querySelector('#keyField');
+  const hint = el.querySelector('#connHint');
+  const tabs = el.querySelectorAll('[data-kind]');
+  tabs.forEach((b) => {
+    b.onclick = () => {
+      kind = b.dataset.kind;
+      tabs.forEach((x) => x.classList.toggle('on', x === b));
+      keyField.hidden = kind !== 'public';
+      hint.textContent = kind === 'public'
+        ? '공개 링크로 공유된 폴더만 읽을 수 있어요.'
+        : '계정 연결은 읽기 전용(drive.readonly) 권한만 요청해요.';
+    };
+  });
+
+  const addBtn = el.querySelector('[data-x="add"]');
+  el.querySelector('[data-x="cancel"]').onclick = () => closeSheet();
+  addBtn.onclick = async () => {
+    const folderId = extractFolderId(folderEl.value);
+    const label = labelEl.value.trim();
+    const apiKey = keyEl.value.trim();
+    if (!folderId) { toast('폴더 링크나 ID를 확인해 주세요.', { error: true }); folderEl.focus(); return; }
+    if (kind === 'public' && !apiKey) { toast('API 키를 입력해 주세요.', { error: true }); keyEl.focus(); return; }
+    if (editId) {
+      setBusy(addBtn, true, '키 확인 중…');
+      const existing = realStore.source(editId);
+      if (!existing) { setBusy(addBtn, false); toast('연결 정보를 찾지 못했어요.', { error: true }); return; }
+      try {
+        const probe = { id: editId, kind: 'public', apiKey, folderId: existing.folderId };
+        await drive.listFolder(probe, existing.folderId);
+        realStore.updateSource(editId, { apiKey, label: label || existing.label, error: '' });
+        closeSheet();
+        toast('키를 저장했어요. 작품을 읽어 오는 중…');
+        scanSource(realStore.source(editId), { force: true });
+      } catch (err) {
+        handleDriveError(err);
+        setBusy(addBtn, false);
+      }
+      return;
+    }
+    if (realStore.sources.some((s) => s.folderId === folderId)) {
+      toast('이미 연결된 폴더예요.');
+      closeSheet();
+      return;
+    }
+    setBusy(addBtn, true, kind === 'oauth' ? '계정 확인 중…' : '폴더 확인 중…');
+    try {
+      await connectSource({ kind, label, folderId, apiKey });
+      closeSheet();
+      if (sampleMode) { sampleMode = false; store = realStore; flowIndex = 0; bmSeeded = false; bmOpen.clear(); }
+      setView('library');
+      toast('연결했어요. 작품을 읽어 오는 중…');
+    } catch (e) {
+      handleDriveError(e);
+      setBusy(addBtn, false);
+    }
+  };
+  if (prefill.auto) setTimeout(() => { if (!folderEl.value) folderEl.focus(); }, 120);
 }
+
+async function connectSource({ kind, label, folderId, apiKey }) {
+  if (kind === 'public') {
+    const tmp = { id: 'tmp_' + Date.now(), kind: 'public', apiKey, folderId };
+    const children = await drive.listFolder(tmp, folderId);
+    if (!children.length) throw new DriveError('폴더가 비어 있어요. 폴더 ID를 확인해 주세요.');
+    const source = realStore.addSource({ kind: 'public', label: label || '공개 폴더', folderId, apiKey });
+    await scanSource(source);
+    return source;
+  }
+  const acct = await drive.connectAccount();
+  const source = realStore.addSource({
+    kind: 'oauth', label: label || '내 드라이브', folderId,
+    token: acct.token, expiresAt: acct.expiresAt, email: acct.email, name: acct.name,
+  });
+  try {
+    const children = await drive.listFolder(source, folderId);
+    if (!children.length) throw new DriveError('폴더가 비어 있어요. 폴더 ID를 확인해 주세요.');
+  } catch (e) {
+    realStore.removeSource(source.id);
+    throw e;
+  }
+  drive.pushToken(source);
+  await scanSource(source);
+  return source;
+}
+
+function openWorkMenu() {
+  const work = store.work(workOpen);
+  if (!work) return;
+  const source = store.source(work.sourceId);
+  const isSample = source?.kind === 'sample';
+  const { el } = openSheet({
+    title: work.name,
+    body: `<div class="optlist">
+      <button type="button" class="opt" data-m="rename">${icon('edit')} 작품 이름 바꾸기</button>
+      ${!isSample ? `<button type="button" class="opt" data-m="rescan">${icon('refresh')} 폴더 새로 읽기</button>` : ''}
+      ${source && source.kind !== 'sample' ? `<button type="button" class="opt" data-m="drive">${icon('drive')} 드라이브에서 열기</button>` : ''}
+    </div>`,
+  });
+  const rescan = el.querySelector('[data-m="rescan"]');
+  if (rescan) rescan.onclick = async () => {
+    closeSheet();
+    try { await scanWork(work, { force: true }); toast('새로 읽었어요'); } catch (e) { handleDriveError(e); }
+    if (workOpen) renderWorkPage();
+    renderView({ refresh: true });
+  };
+  const driveBtn = el.querySelector('[data-m="drive"]');
+  if (driveBtn) driveBtn.onclick = () => {
+    closeSheet();
+    if (!/^[A-Za-z0-9_-]{6,300}$/.test(String(work.folderId || ''))) { toast('폴더 주소를 찾지 못했어요.', { error: true }); return; }
+    window.open(`https://drive.google.com/drive/folders/${encodeURIComponent(work.folderId)}`, '_blank', 'noopener');
+  };
+  el.querySelector('[data-m="rename"]').onclick = async () => {
+    closeSheet();
+    const name = await promptSheet({ title: '작품 이름', label: '이름', value: work.name, ok: '저장' });
+    if (name) { store.updateWork(work.id, { name }); store.save(); if (workOpen) renderWorkPage(); renderView({ refresh: true }); }
+  };
+}
+
+/* =========================================================
+   설정 동작 · 백업
+   ========================================================= */
+function appPageUrl() { return location.origin + location.pathname; }
 
 async function copyAppLink() {
   const url = appPageUrl();
   let ok = false;
-  try {
-    if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(url); ok = true; }
-  } catch {}
+  try { if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(url); ok = true; } } catch {}
   if (!ok) {
     try {
       const ta = document.createElement('textarea');
@@ -1309,8 +1985,7 @@ async function copyAppLink() {
       ta.setAttribute('readonly', '');
       ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
       document.body.appendChild(ta);
-      ta.select();
-      ta.setSelectionRange(0, url.length);
+      ta.select(); ta.setSelectionRange(0, url.length);
       ok = document.execCommand('copy');
       ta.remove();
     } catch { ok = false; }
@@ -1318,76 +1993,10 @@ async function copyAppLink() {
   toast(ok ? '앱 링크를 복사했어요' : '복사하지 못했어요. 주소를 길게 눌러 복사해 주세요.', { error: !ok });
 }
 
-function openSettings() {
-  const s = store.settings;
-  const kb = Math.max(1, Math.round(store.usageBytes() / 1024));
-  openSheet({
-    title: '설정',
-    body: `
-      <div class="field">
-        <label>화면 테마</label>
-        <div class="seg-tabs" id="themeTabs">
-          <button data-theme="system" class="${s.theme === 'system' ? 'on' : ''}">시스템 설정</button>
-          <button data-theme="light" class="${s.theme === 'light' ? 'on' : ''}">라이트</button>
-          <button data-theme="dark" class="${s.theme === 'dark' ? 'on' : ''}">다크</button>
-        </div>
-      </div>
-      <div class="field">
-        <label>건너뛰기 간격</label>
-        <div class="picker" id="skipPicker">
-          ${[10, 15, 30, 60].map((n) => `<button data-skip="${n}" class="${Number(s.skipSec) === n ? 'on' : ''}">${n}초</button>`).join('')}
-        </div>
-      </div>
-      <div class="setrow">
-        <div class="sl"><b>앨범아트</b><small>끄면 목록과 재생 화면에서 표지를 숨겨요</small></div>
-        <div class="sr"><button class="switch ${s.artHidden ? '' : 'on'}" data-act="settings-art" aria-label="앨범아트 표시"></button></div>
-      </div>
-      <div class="setrow">
-        <div class="sl"><b>외부 링크로 열기</b><small>사파리 같은 브라우저에서 새 창으로 열어요</small></div>
-        <div class="sr"><a class="btn sm" href="${esc(safeUrl(appPageUrl()))}" target="_blank" rel="noopener noreferrer" style="text-decoration:none">열기</a></div>
-      </div>
-      <div class="setrow">
-        <div class="sl"><b>앱 링크 복사</b><small>주소를 복사해 붙여넣어요</small></div>
-        <div class="sr"><button class="btn sm" data-act="copy-link">복사</button></div>
-      </div>
-      <div class="setrow">
-        <div class="sl"><b>백업 · 복원</b><small>북마크·구간·재생 위치를 JSON으로</small></div>
-        <div class="sr" style="display:flex;gap:6px">
-          <button class="btn sm" data-act="export">내보내기</button>
-          <button class="btn sm" data-act="import">불러오기</button>
-        </div>
-      </div>
-      <div class="setrow">
-        <div class="sl"><b>저장 공간</b><small>이 기기에만 저장돼요 · ${kb}KB</small></div>
-        <div class="sr"><button class="btn sm danger" data-act="reset">초기화</button></div>
-      </div>
-      <p class="hint" style="margin:14px 0 4px">DRAMA BOX ${APP_VERSION} · 기록은 서버로 보내지 않아요.<br>구글 드라이브는 읽기 전용으로만 접근해요.</p>
-    `,
-  });
-
-  const el = $('#sheet');
-  el.querySelectorAll('#themeTabs [data-theme]').forEach((b) => {
-    b.onclick = () => {
-      store.setSetting('theme', b.dataset.theme);
-      el.querySelectorAll('#themeTabs [data-theme]').forEach((x) => x.classList.toggle('on', x === b));
-      applyTheme();
-    };
-  });
-  el.querySelectorAll('#skipPicker [data-skip]').forEach((b) => {
-    b.onclick = () => {
-      store.setSetting('skipSec', Number(b.dataset.skip));
-      el.querySelectorAll('#skipPicker [data-skip]').forEach((x) => x.classList.toggle('on', x === b));
-      updatePlayerUI();
-      toast(`건너뛰기를 ${b.dataset.skip}초로 바꿨어요`);
-    };
-  });
-}
-
-async function exportBackup() {
-  const data = store.exportObject();
+function exportBackup() {
+  const data = realStore.exportObject();
   const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-  const text = JSON.stringify(data, null, 2);
-  download(`dramabox-backup-${stamp}.json`, text);
+  download(`dramabox-backup-${stamp}.json`, JSON.stringify(data, null, 2));
   toast('백업 파일을 내려받았어요');
 }
 
@@ -1400,20 +2009,21 @@ async function importBackup() {
     title: '백업 불러오기',
     desc: `‘${esc(file.name)}’<br>기존 기록과 합치거나, 덮어쓸 수 있어요.`,
     body: `<div class="optlist">
-        <button class="opt" data-mode="merge">합치기<span class="sub">지금 기록에 백업 내용을 더해요</span></button>
-        <button class="opt" data-mode="replace">덮어쓰기<span class="sub">지금 기록을 지우고 백업으로 바꿔요</span></button>
+        <button type="button" class="opt" data-mode="merge">합치기<span class="sub">지금 기록에 백업 내용을 더해요</span></button>
+        <button type="button" class="opt" data-mode="replace">덮어쓰기<span class="sub">지금 기록을 지우고 백업으로 바꿔요</span></button>
       </div>`,
-    foot: `<button class="btn ghost" data-x="cancel">취소</button>`,
+    foot: `<button class="btn ghost" type="button" data-x="cancel">취소</button>`,
   });
   el.querySelector('[data-x="cancel"]').onclick = () => closeSheet();
   el.querySelectorAll('[data-mode]').forEach((b) => {
     b.onclick = () => {
       try {
-        const summary = store.importObject(obj, { merge: b.dataset.mode === 'merge' });
+        const summary = realStore.importObject(obj, { merge: b.dataset.mode === 'merge' });
         applyTheme();
-        document.documentElement.classList.toggle('no-art', !!store.settings.artHidden);
-        document.body.classList.toggle('no-art', !!store.settings.artHidden);
+        applyArt();
         closeSheet();
+        if (sampleMode) { sampleMode = false; store = realStore; }
+        bmSeeded = false; bmOpen.clear();
         setView('library');
         toast(summary.dropped
           ? `백업을 불러왔어요 (손상된 항목 ${summary.dropped}개는 건넜어요). 드라이브를 다시 연결해 주세요.`
@@ -1434,12 +2044,14 @@ async function resetAll() {
     ok: '초기화', danger: true,
   });
   if (!ok) return;
-  store.reset();
+  realStore.reset();
   closeSheet();
+  sampleMode = false; store = realStore; flowIndex = 0; bmSeeded = false; bmOpen.clear();
+  if (player) player.clearQueue();
   applyTheme();
+  applyArt();
   setView('library');
   toast('초기화했어요');
-  renderView();
 }
 
 /* =========================================================
@@ -1448,52 +2060,90 @@ async function resetAll() {
 function bindGlobal() {
   $$('.tab').forEach((b) => { b.onclick = () => setView(b.dataset.tab); });
 
+  /* 미니 플레이어 */
+  const mini = $('#mini');
+  mini.addEventListener('click', (e) => {
+    if (e.target.closest('#miniPlay')) return;
+    openPlayer();
+  });
+  $('#miniPlay').addEventListener('click', (e) => { e.stopPropagation(); if (player) player.toggle(); });
+  mini.addEventListener('keydown', (e) => {
+    if (e.target.closest('#miniPlay')) return;
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPlayer(); }
+  });
+
+  /* 빠른 검색 입력 */
+  const cmdInput = $('#cmdInput');
+  cmdInput.addEventListener('input', () => { cmdQuery = cmdInput.value; cmdSel = 0; renderCmd(); });
+  cmdInput.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); moveCmd(1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); moveCmd(-1); }
+    else if (e.key === 'Enter') { e.preventDefault(); chooseCmd(cmdItems[cmdSel]); }
+  });
+  $('#cmdList').addEventListener('mousemove', (e) => {
+    const it = e.target.closest('.cmd-item');
+    if (!it) return;
+    const i = Number(it.dataset.idx);
+    if (Number.isFinite(i) && i !== cmdSel) { cmdSel = i; paintCmdSel(false); }
+  });
+  $('#cmdkScrim').onclick = () => closeSearch();
+
   document.addEventListener('click', async (e) => {
+    const cmd = e.target.closest('.cmd-item[data-idx]');
+    if (cmd) { chooseCmd(cmdItems[Number(cmd.dataset.idx)]); return; }
     const t = e.target.closest('[data-act]');
     if (!t) return;
     const act = t.dataset.act;
     const id = t.dataset.id;
 
     if (act === 'seg-play') {
-      if (e.target.closest('[data-act="seg-del"]')) return;
       const seg = segmentById(id);
       if (seg) playSavedSegment(seg);
       return;
     }
 
-    if (act === 'copy-link') { copyAppLink(); return; }
-
     switch (act) {
-      case 'settings': openSettings(); break;
-      case 'go-drive': setView('drive'); break;
+      case 'search': openSearch(); break;
+      case 'viewmode': {
+        setSetting('viewMode', t.dataset.mode === 'grid' ? 'grid' : 'flow');
+        renderView({ refresh: true });
+        break;
+      }
+      case 'sample-on': enableSample(); break;
+      case 'sample-off': disableSample(); break;
+      case 'sample-toggle': if (sampleMode) disableSample(); else enableSample(); if (view === 'settings') renderSettings(); break;
+      case 'connect-jjoo': addSourceSheet({ kind: 'oauth', label: '01. 드씨', auto: true }); break;
+      case 'add-oauth': addSourceSheet({ kind: 'oauth' }); break;
+      case 'add-public': addSourceSheet({ kind: 'public' }); break;
       case 'go-library': setView('library'); break;
+      case 'filter': filterSource = id; flowIndex = 0; renderView({ refresh: true }); break;
+
+      case 'flow-card': {
+        const i = Number(t.dataset.i);
+        if (i === flowIndex) { const w = flowItems[flowIndex]; if (w) openWorkScreen(w.id); }
+        else setFlow(i);
+        break;
+      }
+      case 'flow-play': { const w = flowItems[flowIndex]; if (w) resumeWork(w); break; }
+      case 'flow-open': { const w = flowItems[flowIndex]; if (w) openWorkScreen(w.id); break; }
+
       case 'open-work': openWorkScreen(id); break;
       case 'close-work': closeWorkScreen(); break;
-      case 'clear-q': query = ''; renderLibrary(); $('#q')?.focus(); break;
-      case 'filter': filterSource = id; renderLibrary(); break;
-      case 'resume': {
-        const work = store.work(t.dataset.wid);
-        if (!work) break;
-        const idx = (work.tracks || []).findIndex((x) => x.id === t.dataset.tid);
-        playWork(work, idx >= 0 ? idx : 0);
-        break;
-      }
-      case 'play-work': {
-        const work = store.work(workOpen);
-        playWork(work, 0);
-        break;
-      }
-      case 'resume-work': {
-        const work = store.work(workOpen);
-        resumeWork(work);
-        break;
-      }
-      case 'play-track': {
-        const work = store.work(workOpen);
-        playWork(work, Number(t.dataset.index) || 0);
-        break;
-      }
       case 'work-more': openWorkMenu(); break;
+      case 'work-play': { const work = store.work(workOpen); if (work) resumeWork(work); break; }
+      case 'work-queue-all': { const work = store.work(workOpen); if (work) enqueueWork(work); break; }
+      case 'row-play': { const work = store.work(id); if (work) resumeWork(work); break; }
+      case 'play-track': {
+        const work = store.work(t.dataset.wi);
+        if (work) playTrackOnly(work, t.dataset.ti);
+        break;
+      }
+      case 'queue-add': {
+        const work = store.work(t.dataset.wi);
+        if (work) enqueueTrack(work, t.dataset.ti);
+        break;
+      }
+
       case 'bm-toggle': {
         if (bmOpen.has(id)) bmOpen.delete(id); else bmOpen.add(id);
         renderView({ refresh: true });
@@ -1504,52 +2154,75 @@ function bindGlobal() {
         deleteSegment(id);
         break;
       }
+      case 'seg-edit': {
+        e.stopPropagation();
+        editSegmentSheet(id);
+        break;
+      }
+
       case 'queue-jump': {
         const i = Number(t.dataset.index);
         if (player && player.queue[i]) {
           player.index = i;
           player.loadQueue(player.queue.slice(), i, { autoplay: true });
-          updatePlayerUI(); openPlayer();
+          updatePlayerUI(); updateMini(); openPlayer();
         }
         break;
       }
-      case 'toggle-play': player.toggle(); renderView({ refresh: true }); break;
+      case 'queue-remove': {
+        const i = Number(t.dataset.index);
+        player.removeFromQueue(i);
+        renderView({ refresh: true });
+        break;
+      }
+      case 'queue-clear': {
+        const ok = await confirmSheet({ title: '재생목록을 비울까요?', message: '지금 재생 중인 트랙도 멈춰요. 저장한 구간과 재생 위치는 그대로예요.', ok: '비우기', danger: true });
+        if (ok) { player.clearQueue(); renderView({ refresh: true }); updateMini(); }
+        break;
+      }
+      case 'toggle-play': if (player) player.toggle(); renderView({ refresh: true }); break;
       case 'rec-clear': {
         const ok = await confirmSheet({ title: '최근 재생 기록을 지울까요?', message: '재생 위치는 그대로 남아 있어요.', ok: '지우기', danger: true });
         if (ok) { store.clearRecent(); renderView({ refresh: true }); }
         break;
       }
-      case 'add-oauth': addSourceSheet({ kind: 'oauth' }); break;
-      case 'add-public': addSourceSheet({ kind: 'public' }); break;
+      case 'resume': {
+        const work = store.work(t.dataset.wid);
+        if (!work) break;
+        const idx = (work.tracks || []).findIndex((x) => x.id === t.dataset.tid);
+        playWork(work, idx >= 0 ? idx : 0);
+        break;
+      }
+
       case 'src-refresh': {
-        const s = store.source(id);
+        const s = realStore.source(id);
         if (s) scanSource(s, { force: true });
         break;
       }
       case 'src-reconnect': {
-        const s = store.source(id);
+        const s = realStore.source(id);
         if (!s) break;
         try {
           await drive.reconnect(s.id);
           toast('다시 연결했어요.');
-          scanSource(s, { force: false });
+          scanSource(realStore.source(id), { force: false });
         } catch (err) { handleDriveError(err); }
         break;
       }
       case 'src-key': {
-        const s = store.source(id);
+        const s = realStore.source(id);
         if (s) addSourceSheet({ kind: 'public', label: s.label, folderId: s.folderId, editId: s.id });
         break;
       }
       case 'src-rename': {
-        const s = store.source(id);
+        const s = realStore.source(id);
         if (!s) break;
-        const name = await U.promptSheet({ title: '이름 변경', label: '드라이브 이름', value: s.label, ok: '저장' });
-        if (name) { store.updateSource(id, { label: name }); renderView({ refresh: true }); }
+        const name = await promptSheet({ title: '이름 변경', label: '드라이브 이름', value: s.label, ok: '저장' });
+        if (name) { realStore.updateSource(id, { label: name }); scanSource(realStore.source(id)); renderView({ refresh: true }); }
         break;
       }
       case 'src-remove': {
-        const s = store.source(id);
+        const s = realStore.source(id);
         if (!s) break;
         const ok = await confirmSheet({
           title: '연결을 해제할까요?',
@@ -1558,75 +2231,62 @@ function bindGlobal() {
         });
         if (!ok) break;
         drive.disconnectAccount(id);
-        store.removeSource(id);
-        renderDrive();
+        realStore.removeSource(id);
+        renderView({ refresh: true });
         toast('연결을 해제했어요');
         break;
       }
-      case 'settings-art':
-        toggleArt();
-        if ($('#sheet')) openSettings();
+
+      case 'settings-art': toggleArt(); if (view === 'settings') renderSettings(); break;
+      case 'theme': {
+        setSetting('theme', t.dataset.v);
+        applyTheme();
+        renderSettings();
         break;
+      }
+      case 'skip': {
+        setSetting('skipSec', Number(t.dataset.v));
+        updatePlayerUI();
+        renderSettings();
+        toast(`건너뛰기를 ${t.dataset.v}초로 바꿨어요`);
+        break;
+      }
+      case 'cache-clear': {
+        const ok = await confirmSheet({ title: '재생 캐시를 비울까요?', message: '이 기기에 저장된 오프라인 재생용 트랙이 지워져요. 북마크와 재생 위치는 그대로예요.', ok: '비우기', danger: true });
+        if (!ok) break;
+        await Cache.cacheClear();
+        toast('재생 캐시를 비웠어요');
+        renderSettings();
+        break;
+      }
       case 'export': exportBackup(); break;
-      case 'import': closeSheet(); importBackup(); break;
+      case 'import': importBackup(); break;
       case 'reset': resetAll(); break;
+      case 'copy-link': copyAppLink(); break;
       default: break;
     }
   });
 
-  document.addEventListener('input', (e) => {
-    const el = e.target;
-    if (el && el.id === 'q') {
-      query = el.value;
-      const clearBtn = el.parentElement.querySelector('.clear');
-      if (query && !clearBtn) {
-        el.insertAdjacentHTML('afterend', `<button class="clear" data-act="clear-q" aria-label="검색어 지우기">${icon('close')}</button>`);
-      } else if (!query && clearBtn) {
-        clearBtn.remove();
+  document.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if (cmdOpen) closeSearch(); else openSearch();
+      return;
+    }
+    if (e.key === 'Escape' && cmdOpen) { closeSearch(); return; }
+    if (e.key === '/' && !cmdOpen && !/^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName || '')) {
+      e.preventDefault();
+      openSearch();
+      return;
+    }
+    if (e.key === 'Enter') {
+      const row = document.activeElement?.closest?.('[data-act]');
+      if (row && row.tagName !== 'BUTTON' && row.tagName !== 'A') {
+        e.preventDefault();
+        row.click();
       }
-      renderWorkList();
     }
   });
-
-  document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter') return;
-    const row = document.activeElement?.closest('[data-act="seg-play"]');
-    if (row) { e.preventDefault(); row.click(); }
-  });
-
-  window.addEventListener('hashchange', () => {});
-}
-
-function openWorkMenu() {
-  const work = store.work(workOpen);
-  if (!work) return;
-  const source = store.source(work.sourceId);
-  const { el } = openSheet({
-    title: work.name,
-    body: `<div class="optlist">
-      <button class="opt" data-m="rescan">${icon('refresh')} 폴더 새로 읽기</button>
-      ${source ? `<button class="opt" data-m="drive">${icon('drive')} 드라이브에서 열기</button>` : ''}
-      <button class="opt" data-m="rename">${icon('edit')} 작품 이름 바꾸기</button>
-    </div>`,
-  });
-  el.querySelector('[data-m="rescan"]').onclick = async () => {
-    closeSheet();
-    try { await scanWork(work, { force: true }); toast('새로 읽었어요'); }
-    catch (e) { handleDriveError(e); }
-    if (workOpen) renderWorkScreen();
-    renderView({ refresh: true });
-  };
-  const driveBtn = el.querySelector('[data-m="drive"]');
-  if (driveBtn) driveBtn.onclick = () => {
-    closeSheet();
-    if (!/^[A-Za-z0-9_-]{6,300}$/.test(String(work.folderId || ''))) { toast('폴더 주소를 찾지 못했어요.', { error: true }); return; }
-    window.open(`https://drive.google.com/drive/folders/${encodeURIComponent(work.folderId)}`, '_blank', 'noopener');
-  };
-  el.querySelector('[data-m="rename"]').onclick = async () => {
-    closeSheet();
-    const name = await U.promptSheet({ title: '작품 이름', label: '이름', value: work.name, ok: '저장' });
-    if (name) { store.updateWork(work.id, { name }); store.save(); renderWorkScreen(); renderView({ refresh: true }); }
-  };
 }
 
 /* =========================================================
@@ -1641,12 +2301,11 @@ function handleQuery() {
   const label = p.get('name') || '';
   const apiKey = p.get('key') || '';
   if (folderId) {
-    const existing = store.sources.find((s) => s.folderId === folderId);
+    const existing = realStore.sources.find((s) => s.folderId === folderId);
     if (existing) {
-      setView('drive');
+      setView('settings');
       toast('이미 연결된 폴더예요.');
     } else {
-      setView('drive');
       addSourceSheet({ folderId, label, apiKey, kind: apiKey ? 'public' : 'oauth', auto: true });
     }
   }
@@ -1660,8 +2319,17 @@ boot();
 
 window.DRAMA = {
   version: APP_VERSION,
-  store, drive, player,
-  openSettings, openWorkScreen, playWork, renderView, addSourceSheet,
+  store: realStore,
+  get activeStore() { return store; },
+  get sampleMode() { return sampleMode; },
+  drive,
+  get player() { return player; },
+  Cache,
+  U,
+  enableSample, disableSample, setView, renderView, openSearch, closeSearch,
+  openWorkScreen, closeWorkScreen, openPlayer, closePlayer,
+  playWork, playTrackOnly, playSavedSegment, quickSaveSegment, setFlow,
   get view() { return view; },
+  get flowIndex() { return flowIndex; },
   BASE, DEFAULT_CLIENT_ID,
 };

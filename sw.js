@@ -2,7 +2,7 @@
    - 앱 껍데기는 오프라인 캐시
    - /_drive/<source>/<file> 는 구글 드라이브로 토큰을 붙여 Range 그대로 중계 (시크 가능)
 */
-const VERSION = '1.0.3';
+const VERSION = '2.0.0';
 const CACHE = `drama-box-v${VERSION}`;
 const SHELL = [
   './',
@@ -14,6 +14,8 @@ const SHELL = [
   './js/drive.js',
   './js/player.js',
   './js/ui.js',
+  './js/cache.js',
+  './js/sample.js',
   './manifest.webmanifest',
   './icons/icon.svg',
   './icons/icon-192.png',

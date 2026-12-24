@@ -1,10 +1,13 @@
 /**
- * DRAMA BOX — 재생 엔진.
- * 하나의 <audio>로 트랙 대기열, 반복, 배속, A-B 무한 반복, 수면 타이머, 위치 저장을 맡는다.
- * 실제 URL/블롭은 주입받은 resolver가 만든다 (계정별 토큰 프록시 / 공개 API 키).
+ * DRAMA BOX v2 — 재생 엔진.
+ * 하나의 <audio>로 트랙 대기열, 반복, 배속, A-B 무한 반복, 수면 타이머, 위치 저장, 잠금화면 MediaSession을 맡는다.
+ * 실제 URL/블롭은 주입받은 resolver가 만든다:
+ *   - resolver.resolve(source, track) : 재생 캐시(IndexedDB)를 먼저 보고, 없으면 스트리밍 주소 (async)
+ *   - resolver.url(source, track)     : 스트리밍 주소 (sync 폴백)
+ *   - resolver.blob(source, track)    : 스트리밍이 막혔을 때 파일 전체를 내려받는 폴백
  */
 
-const SPEEDS = [0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0];
+const SPEEDS = [0.75, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0];
 
 export class Player extends EventTarget {
   constructor({ audio, resolver, onPosition, onDuration, onNotice, onRecent }) {
@@ -25,8 +28,11 @@ export class Player extends EventTarget {
     this.sleep = { mode: null, minutes: 0, endsAt: 0 };
     this._pending = null;
     this._blobUrls = [];
-    this._usingBlob = false;
+    this._usingBlob = false;  // 스트리밍 실패 → blob 폴백을 이미 시도했는지
+    this._srcKind = 'stream'; // stream | blob | cache
+    this._loadSeq = 0;
     this._lastSave = 0;
+    this._lastPosState = 0;
     this._raf = 0;
     this._timer = 0;
     this._destroyed = false;
@@ -64,7 +70,7 @@ export class Player extends EventTarget {
 
   /* ---------------- queue ---------------- */
   /**
-   * @param {Array} items [{ track, work, source }]
+   * @param {Array} items [{ track, work, source, resumeAt }]
    * @param {number} index
    */
   loadQueue(items, index, { autoplay = true, seekTo = null } = {}) {
@@ -73,13 +79,58 @@ export class Player extends EventTarget {
     this._loadCurrent({ autoplay, seekTo });
   }
 
+  /** 선택한 트랙 하나만 재생 — 화면 목록 전체를 강제로 큐에 넣지 않는다 */
   loadOne(item, { autoplay = true, seekTo = null } = {}) {
     this.queue = [item];
     this.index = 0;
     this._loadCurrent({ autoplay, seekTo });
   }
 
-  _loadCurrent({ autoplay, seekTo }) {
+  /** 재생목록 끝에 트랙을 담는다. 큐가 비어 있으면 첫 항목이 된다 */
+  enqueue(item) {
+    if (!item) return this.queue.length;
+    const same = this.queue.findIndex((x) => x.track.id === item.track.id && x.work?.id === item.work?.id);
+    if (same >= 0) return this.queue.length;
+    this.queue.push(item);
+    if (this.index < 0) this.index = 0;
+    this._emit();
+    return this.queue.length;
+  }
+
+  removeFromQueue(index) {
+    if (index < 0 || index >= this.queue.length) return;
+    if (index === this.index) {
+      if (this.queue.length === 1) { this.stop(); return; }
+      this.queue.splice(index, 1);
+      this.index = Math.min(index, this.queue.length - 1);
+      this._loadCurrent({ autoplay: !this.audio.paused, seekTo: null });
+      return;
+    }
+    this.queue.splice(index, 1);
+    if (index < this.index) this.index -= 1;
+    this._emit();
+  }
+
+  clearQueue() {
+    this.stop();
+    this.queue = [];
+    this.index = -1;
+    this._emit();
+  }
+
+  stop() {
+    try { this.audio.pause(); } catch {}
+    try { this.audio.removeAttribute('src'); this.audio.load(); } catch {}
+    this.current = null;
+    this.ab = { a: null, b: null, active: false };
+    this._pending = null;
+    this._loadSeq += 1;
+    this._stopLoop();
+    this.dispatchEvent(new CustomEvent('time'));
+    this._emit();
+  }
+
+  async _loadCurrent({ autoplay, seekTo }) {
     const item = this.queue[this.index];
     if (!item) return;
     // 트랙을 바꾸기 전에 이전 트랙의 마지막 위치를 남긴다
@@ -90,21 +141,40 @@ export class Player extends EventTarget {
     this.current = item;
     this.ab = { a: null, b: null, active: false };
     this._usingBlob = false;
+    this._srcKind = 'stream';
+    const seq = ++this._loadSeq;
     const pos = seekTo != null ? seekTo : (item.resumeAt != null ? item.resumeAt : 0);
     this._pending = { seekTo: pos, autoplay };
 
-    let src = '';
-    try { src = this.resolver.url(item.source, item.track); } catch (e) { this.onNotice(e.message || '재생 주소를 만들지 못했어요.'); }
-    if (!src) return;
-    this.audio.src = src;
-    this.audio.load();
-    this.audio.playbackRate = this.rate;
     this._emit();
     this.dispatchEvent(new CustomEvent('track', { detail: item }));
     this.onRecent(item);
 
+    let src = '';
+    let fromCache = false;
+    if (typeof this.resolver.resolve === 'function') {
+      try {
+        const got = await this.resolver.resolve(item.source, item.track);
+        if (seq !== this._loadSeq) {         // 그사이 다른 트랙을 골랐다
+          if (got && got.url && got.revoke) { try { URL.revokeObjectURL(got.url); } catch {} }
+          return;
+        }
+        if (got && got.url) { src = got.url; fromCache = !!got.fromCache; }
+      } catch (e) {
+        if (seq !== this._loadSeq) return;
+      }
+    }
+    if (!src) {
+      try { src = this.resolver.url(item.source, item.track); } catch (e) { this.onNotice(e.message || '재생 주소를 만들지 못했어요.'); }
+    }
+    if (!src) return;
+    this._srcKind = fromCache ? 'cache' : 'stream';
+    this.audio.src = src;
+    this.audio.load();
+    this.audio.playbackRate = this.rate;
+    this._emit();
+
     if (pos > 0) {
-      // 메타데이터를 기다리지 않고 바로 시도 (대부분 동작)
       try { this.audio.currentTime = pos; } catch {}
     }
     this._lastSave = 0;
@@ -141,8 +211,10 @@ export class Player extends EventTarget {
   /* ---------------- transport ---------------- */
   play() {
     if (!this.current && this.queue.length) this._loadCurrent({ autoplay: true, seekTo: 0 });
-    const p = this.audio.play();
-    if (p && p.catch) p.catch(() => this._emit());
+    else if (this.audio.src) {
+      const p = this.audio.play();
+      if (p && p.catch) p.catch(() => this._emit());
+    }
   }
   pause() { this.audio.pause(); }
   toggle() { if (this.playing) this.pause(); else this.play(); }
@@ -158,14 +230,14 @@ export class Player extends EventTarget {
   skip(sec) { this.seek(this.time + sec); }
 
   setRate(r) {
-    const rate = Math.min(2, Math.max(0.8, Number(r) || 1));
-    this.rate = Math.round(rate * 10) / 10;
+    const rate = Math.min(2, Math.max(0.75, Number(r) || 1));
+    this.rate = Math.round(rate * 100) / 100;
     this.audio.playbackRate = this.rate;
     this._emit();
   }
   speedStep(dir = 1) {
     const i = SPEEDS.indexOf(this.rate);
-    const next = SPEEDS[Math.min(SPEEDS.length - 1, Math.max(0, (i < 0 ? 2 : i) + dir))];
+    const next = SPEEDS[Math.min(SPEEDS.length - 1, Math.max(0, (i < 0 ? 3 : i) + dir))];
     this.setRate(next);
   }
 
@@ -204,6 +276,7 @@ export class Player extends EventTarget {
   setABPoint(point) {
     if (point === 'a') {
       this.ab.a = this.time;
+      this.ab.active = false;
       if (this.ab.b != null && this.ab.b <= this.ab.a + 1) this.ab.b = null;
     } else {
       const b = this.time;
@@ -212,6 +285,7 @@ export class Player extends EventTarget {
       }
       if (b <= this.ab.a + 0.5) { this.onNotice('B는 A보다 뒤에 있어야 해요.'); return; }
       this.ab.b = b;
+      this.ab.active = true;   // B를 잡으면 바로 A↔B 반복 시작
     }
     this._emit();
   }
@@ -236,7 +310,7 @@ export class Player extends EventTarget {
     this._emit();
   }
 
-  /* 저장된 구간 재생 — A로 이동해 A↔B 무한 반복 (B가 없으면 A로 이동) */
+  /** 저장된 구간 재생 — A로 이동해 A↔B 무한 반복 (B가 없으면 A로 이동) */
   playSegment(seg) {
     if (!this.current) return;
     if (seg.b != null && seg.b > seg.a) {
@@ -248,13 +322,6 @@ export class Player extends EventTarget {
     }
     this.play();
     this._emit();
-  }
-
-  _inAB() {
-    const { a, b, active } = this.ab;
-    if (!active || a == null || b == null) return false;
-    const t = this.time;
-    return t >= a && t < b;
   }
 
   /* ---------------- sleep timer ---------------- */
@@ -311,9 +378,7 @@ export class Player extends EventTarget {
     if (!this.current) return;
     const { a, b, active } = this.ab;
     if (active && a != null && b != null) {
-      if (this.time >= b || this.time < a - 0.35) {
-        if (this.time >= b) this.seek(a);
-      }
+      if (this.time >= b) this.seek(a);
     }
     this.dispatchEvent(new CustomEvent('time'));
 
@@ -322,6 +387,23 @@ export class Player extends EventTarget {
       this._lastSave = nowMs;
       this._savePosition();
     }
+    if (nowMs - this._lastPosState > 1000) {
+      this._lastPosState = nowMs;
+      this._syncPositionState();
+    }
+  }
+
+  _syncPositionState() {
+    if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') return;
+    const d = this.duration;
+    if (!Number.isFinite(d) || d <= 0) return;
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: d,
+        playbackRate: this.rate || 1,
+        position: Math.min(Math.max(0, this.time), d),
+      });
+    } catch {}
   }
 
   _savePosition(silent = false) {
@@ -354,12 +436,27 @@ export class Player extends EventTarget {
   _onError() {
     const item = this.current;
     if (!item) return;
+    // 1) 재생 캐시 블롭이 깨졌으면 스트리밍으로 한 번 더
+    if (this._srcKind === 'cache') {
+      this._srcKind = 'stream';
+      try {
+        const url = this.resolver.url(item.source, item.track);
+        if (url) {
+          const wasPlaying = !this.audio.paused;
+          this.audio.src = url;
+          this.audio.load();
+          this._pending = { seekTo: this.time || 0, autoplay: wasPlaying };
+          return;
+        }
+      } catch {}
+    }
     if (this._usingBlob) {
       this.onNotice('이 파일을 재생할 수 없어요. 형식을 확인해 주세요.');
       return;
     }
     const pendingSeek = this.time || this._pending?.seekTo || 0;
     this._usingBlob = true;
+    this._srcKind = 'blob';
     this.onNotice('스트리밍이 막혀 파일을 내려받아 재생해요…');
     Promise.resolve()
       .then(() => this.resolver.blob(item.source, item.track))
@@ -398,11 +495,14 @@ export class Player extends EventTarget {
   updateMediaMeta({ title, artist, artwork }) {
     if (!('mediaSession' in navigator)) return;
     try {
+      let art = [];
+      if (Array.isArray(artwork)) art = artwork.filter((a) => a && a.src);
+      else if (artwork) art = [{ src: artwork, sizes: '512x512' }];
       navigator.mediaSession.metadata = new MediaMetadata({
         title: title || 'DRAMA BOX',
         artist: artist || '',
         album: 'DRAMA BOX',
-        artwork: artwork ? [{ src: artwork, sizes: '512x512', type: 'image/png' }] : undefined,
+        artwork: art,
       });
     } catch {}
   }
