@@ -1,4 +1,4 @@
-# TRACK DECK v2.3.1 (트랙덱)
+# TRACK DECK v2.4.0 (트랙덱)
 
 구글 드라이브에 모아 둔 **오디오 드라마**를 이어 듣고, 좋아하는 대사를 구간으로 저장하고, A↔B로 무한 반복하는 개인 보관함 PWA.
 구 **DRAMA BOX**가 이름과 주소를 바꿔 **TRACK DECK**(저장소 `harumana/track-deck`)으로 옮겨 왔어요.
@@ -6,6 +6,22 @@
 - 앱: <https://harumana.github.io/track-deck/>
 - 설치: 아이폰 사파리에서 열고 **공유 → 홈 화면에 추가** (전체 화면 앱으로 실행돼요)
 - `01. 드씨`를 바로 붙이는 링크: `https://harumana.github.io/track-deck/?add=1P8jq23zjB5MFowoIGvVTeuDaoeZ99Mif&name=01.%20%EB%93%9C%EC%94%A8`
+- 여러 드라이브의 드씨 폴더를 **바로가기로 모아 둔** `TRACK DECK - 드씨 통합` 링크: `https://harumana.github.io/track-deck/?add=128FKp5XSVADS3XIPA6O_EhNuvPV9FSpK&name=TRACK%20DECK%20-%20%EB%93%9C%EC%94%A8%20%ED%86%B5%ED%95%A9`
+
+## v2.4에서 달라진 것 — Google Drive 바로가기(Shortcut) 폴더·파일 지원
+
+- 하나의 폴더(예: `TRACK DECK - 드씨 통합`) 안에 다른 드라이브의 드씨 폴더를 **Google Drive 바로가기**(`application/vnd.google-apps.shortcut`)로 모아 두면, 그 바로가기들을 **작품 폴더로 인식**해요
+  - 목록 요청에 `shortcutDetails(targetId,targetMimeType)`를 함께 받아(`fields`), `targetMimeType`이 폴더인 바로가기(`resolveFolderId`)를 작품·하위 폴더로 취급
+  - **표시 이름은 바로가기 자신의 이름**을 쓰고, **작품 ID·`folderId`는 실제 대상 폴더의 `targetId`**를 씁니다 — 같은 작품이 여러 경로(중복 링크)로 겹쳐도 작품 하나로 합쳐져요
+  - 하위 폴더를 **재귀 탐색**해 2단 이상 중첩된 폴더도 트랙을 모으고, 그룹 이름은 `1부 / 1부 심화`처럼 경로로 표시
+  - **순환 바로가기(A→B→A, 자기 자신) 방지**: 폴더 ID 기준 `visited` 집합으로 이미 훑은 폴더는 다시 파고들지 않아요 (폴더당 목록 조회 1회)
+  - 같은 파일이 두 경로에서 두 번 나와도 `seenFiles`(파일 ID)로 중복 트랙을 만들지 않아요
+  - **오디오·이미지 파일 바로가기**는 `targetId`를 실제 파일 ID로 써서 재생·ID3 커버 추출·표지 로딩이 원본 파일로 그대로 동작해요 (`resolveFileId`, 바로가기는 `targetMimeType`으로 오디오/이미지 판별)
+  - 모든 Drive 요청에 `supportsAllDrives=true`, 목록에 `includeItemsFromAllDrives=true` (공유 드라이브 안의 바로가기 대상 탐색)
+  - `?add=폴더ID&name=이름` 링크도 그대로 — 통합 폴더 ID 하나면 전 드라이브의 드씨가 한 화면에
+- 앨범아트 숨김 설정 문구에서 `일코` 표현을 뺐어요 — `앨범아트를 숨겼어요` / `앨범아트 숨김(표지 감추기)` (기능은 그대로)
+- `sw.js` `2.4.0` — 캐시 이름 `track-deck-v2.4.0`, 정적 자산 쿼리 `?v=2.4.0`
+- 저장 데이터(`localStorage` `dramabox.v1`, IndexedDB `drama-box`·`playCache`·`coverCache`)와 v2.3.1 아이콘은 그대로예요
 
 ## v2.3.1에서 달라진 것 — 새 앱 아이콘(라벤더 그레이 + 화이트)
 
@@ -95,13 +111,14 @@ UI/UX를 바닥부터 다시 설계했습니다 — **Apple Liquid Glass · 아�
 
 ### 설정
 - **드라이브**: 여러 구글 계정 동시 연결(계정마다 토큰·이메일 따로), 로그인 없이 **공개 폴더 + Google API 키**, 새로고침·다시 연결·이름 변경·해제
-- 재생: 건너뛰기 간격, 앨범아트 ON/OFF(일코 모드)
+- 재생: 건너뛰기 간격, 앨범아트 숨김(표지 감추기)
 - 화면: 테마 `자동(기기 설정) / 라이트 / 다크`
 - 백업·복원, 외부 링크로 열기, 앱 링크 복사, 저장 공간 초기화
 
 ### 멀티 드라이브 · 보안 (v1.0.3 그대로)
 - 링크로 한 번에 추가: `?add=폴더ID&name=이름` (API 키 모드면 `&key=API키`)
 - **공유 드라이브(Shared Drive)** 지원 — 모든 Drive 요청에 `supportsAllDrives=true`, 목록에는 `includeItemsFromAllDrives=true`
+- **Google Drive 바로가기(Shortcut)** 폴더·파일 자동 인식 (v2.4 — `README`의 v2.4 절 참고)
 - 백업 JSON에서 **`apiKey` · `token` · `expiresAt` 제외**, 가져오기 **스키마 검증** · **`__proto__` 오염 차단**
 - **`safeUrl()` / `safeImgUrl()` + CSP**: `javascript:`·`data:text/html`·`data:image/svg+xml` 같은 주소는 화면에 넣지 않아요
 - 서비스워커 `sw.js` 버전(`2.1.0`)을 올려 구버전 캐시를 자동 교체
@@ -132,6 +149,7 @@ sw.js                 껍데기 캐시 + 드라이브 스트리밍 프록시
 tools/qa_v2.py        Playwright QA(모바일 라이트/다크 · 데스크톱 · 보안 · 인터랙션 60항목)
 tools/qa_v21.py       Playwright QA(커버플로우 스와이프 · OAuth 표지 로딩)
 tools/qa_v23.py       Playwright QA(MP3 내장 APIC 커버 추출 · Range · IndexedDB 캐시 · 1/30 인디케이터 · 하단 여백)
+tools/qa_v24.py       Playwright QA(Google Drive 바로가기 폴더·파일 · 순환 차단 · 중복 병합 · ?add= 통합 링크)
 tools/test_id3.mjs    ID3v2 APIC 파서 단위 테스트(node tools/test_id3.mjs)
 tools/jscheck.py      JS 괄호·리터럴 검사(노드 없는 환경용)
 tools/check_drive_params.py  supportsAllDrives 파라미터 검사
@@ -146,6 +164,7 @@ node tools/test_id3.mjs         # ID3v2 APIC 파서 단위 테스트
 python3 tools/qa_v2.py          # 모바일 라이트/다크 · 데스크톱
 python3 tools/qa_v21.py         # 커버플로우 스와이프 · OAuth 표지
 python3 tools/qa_v23.py         # 내장 APIC 커버 · Range · 캐시 · 인디케이터 · 하단 여백
+python3 tools/qa_v24.py         # 바로가기 폴더·파일 · 순환 차단 · 중복 병합 · 통합 링크
 ```
 
 ## 직접 호스팅하기

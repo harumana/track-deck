@@ -14,7 +14,7 @@
      (작품 6개 샘플은 기존 점 유지)
   C) 하단 도크 여백: scroll-padding-bottom · .app padding-bottom · '모든 작품' 제목 여백,
      짧은 화면(390×780)에서도 목록 끝·제목이 도크에 가리지 않음
-  D) 서비스 워커: 캐시 이름 track-deck-v2.3.0 (js/id3.js 포함), 버전 2.3.0
+  D) 서비스 워커: 캐시 이름 track-deck-v2.4.0 (js/id3.js 포함), 버전 2.4.0
 
   python3 tools/qa_v23.py
   DRAMA_QA_OUT=/workspace/downloads/track_deck/qa_v23  (캡처 기본 경로: /workspace/downloads/track_deck)
@@ -454,7 +454,7 @@ def main():
           };
         }""")
         report["s1"] = s1
-        check("v23_version_2_3_0", s1["version"] == "2.3.0", s1["version"])
+        check("v23_version_2_4_0", s1["version"] == "2.4.0", s1["version"])
         check("v23_indicator_pill_1_of_30", s1["flowCount"] == "1/ 30" and s1["flowCountB"] == "1" and s1["flowDots"] == 0 and s1["dotsI"] == 0,
               {"flowCount": s1["flowCount"], "flowDots": s1["flowDots"], "dotsI": s1["dotsI"]})
         near_by_i = {c["i"]: c for c in s1["near"]}
@@ -719,7 +719,7 @@ def main():
         check("v23_sample_console_errors_0", len([m for m in bag2["console"] if m["type"] == "error"]) == 0, bag2["console"][:3])
         ctx2.close()
 
-        # ══════════════ D) 서비스 워커 캐시 v2.3.0 ══════════════
+        # ══════════════ D) 서비스 워커 캐시 v2.4.0 ══════════════
         ctx3 = browser.new_context(viewport={"width": 390, "height": 844}, locale="ko-KR")
         pg3 = ctx3.new_page()
         pg3.goto(base + "/", wait_until="networkidle")
@@ -728,13 +728,13 @@ def main():
         pg3.wait_for_timeout(1200)
         sw = pg3.evaluate("""async () => {
           const keys = await caches.keys();
-          const c = await caches.open('track-deck-v2.3.0');
+          const c = await caches.open('track-deck-v2.4.0');
           const reqs = (await c.keys()).map((r) => new URL(r.url).pathname);
           const reg = await navigator.serviceWorker.getRegistration();
           return { keys, hasId3: reqs.some((p) => p.endsWith('/js/id3.js')), ctl: !!navigator.serviceWorker.controller, active: reg && reg.active ? reg.active.scriptURL : '' };
         }""")
         report["sw"] = sw
-        check("v23_sw_cache_track_deck_v230", "track-deck-v2.3.0" in sw["keys"] and sw["hasId3"] and sw["ctl"], sw)
+        check("v23_sw_cache_track_deck_v240", "track-deck-v2.4.0" in sw["keys"] and sw["hasId3"] and sw["ctl"], sw)
         ctx3.close()
 
         browser.close()

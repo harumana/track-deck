@@ -13,9 +13,11 @@ export const API = 'https://www.googleapis.com/drive/v3';
 export const DEFAULT_CLIENT_ID = '913725697175-67u6qe3r7nl33hhcknfsr4n4svmdfs4g.apps.googleusercontent.com';
 export const SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
 export const FOLDER_MIME = 'application/vnd.google-apps.folder';
+// v2.4: 다른 드라이브의 폴더·파일을 가리키는 '바로가기' — shortcutDetails(targetId, targetMimeType) 로 대상을 안다
+export const SHORTCUT_MIME = 'application/vnd.google-apps.shortcut';
 
 const AUDIO_RE = /\.(mp3|m4a|m4b|aac|flac|wav|ogg|oga|opus|wma|aiff?|mpeg|mpg)$/i;
-const FIELDS = 'nextPageToken, files(id,name,mimeType,size,createdTime,modifiedTime,parents,driveId,thumbnailLink)';
+const FIELDS = 'nextPageToken, files(id,name,mimeType,size,createdTime,modifiedTime,parents,driveId,thumbnailLink,shortcutDetails(targetId,targetMimeType))';
 
 export const BASE = location.pathname.replace(/\/[^/]*$/, '/');
 export const SW_STREAM = BASE + '_drive/';
@@ -27,16 +29,62 @@ export class DriveError extends Error {
   constructor(message, status) { super(message); this.name = 'DriveError'; this.status = status; }
 }
 
-export const isFolder = (f) => f && f.mimeType === FOLDER_MIME;
+/** 구글 드라이브 바로가기(application/vnd.google-apps.shortcut)인가 */
+export const isShortcut = (f) => !!f && f.mimeType === SHORTCUT_MIME;
+
+/** 바로가기가 가리키는 실제 대상의 MIME — 바로가기가 아니면 자기 mimeType */
+function targetMimeOf(f) {
+  if (isShortcut(f)) return String(f.shortcutDetails?.targetMimeType || '');
+  return String(f?.mimeType || '');
+}
+
+/** 폴더이거나 폴더를 가리키는 바로가기 (v2.4 — 바로가기 폴더를 작품·하위 폴더로 취급) */
+export const isFolder = (f) => {
+  if (!f) return false;
+  if (f.mimeType === FOLDER_MIME) return true;
+  return isShortcut(f)
+    && f.shortcutDetails?.targetMimeType === FOLDER_MIME
+    && !!f.shortcutDetails?.targetId;
+};
+
+/** 폴더(또는 폴더 바로가기)의 실제 폴더 ID — 목록 조회·작품 ID·중복 방지에 쓴다 */
+export const resolveFolderId = (f) => {
+  if (!f) return '';
+  if (f.mimeType === FOLDER_MIME) return f.id || '';
+  if (isShortcut(f) && f.shortcutDetails?.targetMimeType === FOLDER_MIME) return f.shortcutDetails.targetId || '';
+  return '';
+};
+
+/** 오디오·이미지 등 파일(또는 파일 바로가기)의 실제 파일 ID — 바로가기면 targetId */
+export function resolveFileId(f) {
+  if (!f) return '';
+  if (!isShortcut(f)) return f.id || '';
+  const d = f.shortcutDetails || {};
+  if (!d.targetId || d.targetMimeType === FOLDER_MIME) return '';
+  return d.targetId;
+}
+
 export function isAudio(f) {
   if (!f || isFolder(f)) return false;
-  if (String(f.mimeType || '').startsWith('audio/')) return true;
+  const mime = targetMimeOf(f);
+  if (mime.startsWith('audio/')) return true;
+  // 오디오가 아닌 대상(이미지·문서 등)을 가리키는 바로가기는 이름만으로 오디오라 하지 않는다
+  if (isShortcut(f) && mime && mime !== 'application/octet-stream') return false;
   return AUDIO_RE.test(f.name || '');
 }
 export function isImage(f) {
   if (!f || isFolder(f)) return false;
-  if (String(f.mimeType || '').startsWith('image/')) return true;
+  const mime = targetMimeOf(f);
+  if (mime.startsWith('image/')) return true;
+  if (isShortcut(f) && mime && mime !== 'application/octet-stream') return false;
   return /\.(png|jpe?g|webp|gif|avif|heic)$/i.test(f.name || '');
+}
+
+/** 바로가기는 실제 대상의 id·mimeType 으로 바꾼 파일 항목을 돌려준다 (표시 이름·크기 등은 바로가기 그대로) */
+function mediaFile(f) {
+  const id = resolveFileId(f);
+  if (!id) return null;
+  return { ...f, id, mimeType: targetMimeOf(f) || f.mimeType || '' };
 }
 
 /** Drive 썸네일 링크(기본 =s220)를 카드·플레이어에 쓸 고해상도(=s600)로 바꾼다 */
@@ -318,6 +366,60 @@ export class DriveHub {
       out.push(...(json.files || []));
       pageToken = json.nextPageToken || '';
     } while (pageToken);
+    return out;
+  }
+
+  /**
+   * 폴더 하나와 그 아래 폴더(바로가기 포함)를 재귀 탐색해 오디오·이미지 항목을 모은다. (v2.4)
+   *
+   * - 폴더를 가리키는 바로가기는 shortcutDetails.targetId 폴더로 이어서 파고든다.
+   *   표시 이름(sub)은 언제나 바로가기 자신의 name 을 쓴다.
+   * - 오디오·이미지 파일 바로가기는 실제 파일 ID(targetId)를 id 로 돌려준다.
+   *   → 재생·커버 요청이 원본 파일로 가고, 같은 작품·트랙이 다른 경로로 겹쳐도 ID 가 같다.
+   * - visited(폴더 ID)에 이미 들어간 폴더는 다시 파고들지 않는다.
+   *   → 순환 바로가기(A→B→A)나 같은 폴더를 가리키는 바로가기가 겹쳐도 무한 루프 없이 끝난다.
+   * - seenFiles(파일 ID)로 같은 파일이 두 경로에서 두 번 나오지 않게 한다.
+   *
+   * @returns {{ tracks: {file: object, sub: string|null}[], images: {file: object, sub: string|null}[], folderCount: number }}
+   */
+  async collectMedia(source, folderId, { visited = new Set(), seenFiles = new Set(), sub = '' } = {}) {
+    const out = { tracks: [], images: [], folderCount: 0 };
+    const root = String(folderId || '');
+    if (!root || visited.has(root)) return out;
+    visited.add(root);
+
+    let children = [];
+    try {
+      children = await this.listFolder(source, root);
+    } catch (e) {
+      // 연결 만료는 그대로 올려 보내고, 그 밖의 오류(권한 없는 바로가기 대상 등)는 빈 폴더처럼 넘어간다
+      if (e instanceof NeedsAuth) throw e;
+      return out;
+    }
+
+    const folders = [];
+    for (const f of children) {
+      if (isFolder(f)) {
+        const id = resolveFolderId(f);
+        if (id && !visited.has(id)) folders.push({ f, id });
+      } else if (isAudio(f)) {
+        const file = mediaFile(f);
+        if (file && !seenFiles.has(file.id)) { seenFiles.add(file.id); out.tracks.push({ file, sub: sub || null }); }
+      } else if (isImage(f)) {
+        const file = mediaFile(f);
+        if (file && !seenFiles.has(file.id)) { seenFiles.add(file.id); out.images.push({ file, sub: sub || null }); }
+      }
+    }
+
+    out.folderCount += folders.length;
+    for (const { f, id } of folders) {
+      const name = (f.name || '').trim();
+      const childSub = sub ? `${sub} / ${name}` : name;
+      const child = await this.collectMedia(source, id, { visited, seenFiles, sub: childSub });
+      out.tracks.push(...child.tracks);
+      out.images.push(...child.images);
+      out.folderCount += child.folderCount;
+    }
     return out;
   }
 

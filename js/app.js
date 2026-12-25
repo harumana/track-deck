@@ -8,7 +8,7 @@
 import { Store } from './store.js';
 import {
   DriveHub, NeedsAuth, DriveError, BASE,
-  isAudio, isFolder, isImage, extractFolderId, DEFAULT_CLIENT_ID, hiResThumb,
+  isFolder, resolveFolderId, extractFolderId, DEFAULT_CLIENT_ID, hiResThumb,
 } from './drive.js';
 import { Player } from './player.js';
 import * as Cache from './cache.js';
@@ -24,7 +24,7 @@ const {
   safeUrl, safeImgUrl,
 } = U;
 
-const APP_VERSION = '2.3.1';
+const APP_VERSION = '2.4.0';
 const SAMPLE_KEY = 'dramabox.v1.sample';   // 이전 이름(DRAMA BOX) 때의 키 그대로 — 샘플 모드 기록도 유지
 const SPEEDS = [0.75, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0];
 const TABS = ['library', 'bookmarks', 'queue', 'settings'];
@@ -265,7 +265,7 @@ function renderTopbar() {
 
   el.innerHTML = `
     <div class="topbar-row">
-      <span class="brand"><img class="brand-mark" src="icons/icon-192.png?v=2.3.1" alt="" width="24" height="24" decoding="async" />TRACK DECK</span>
+      <span class="brand"><img class="brand-mark" src="icons/icon-192.png?v=2.4.0" alt="" width="24" height="24" decoding="async" />TRACK DECK</span>
       <div class="topbar-actions">${actions}</div>
     </div>
     <h1 class="big-title">${TITLES[view]}</h1>
@@ -720,7 +720,7 @@ function findResume(work) {
 
 function onboardHTML() {
   return `<section class="onboard">
-    <img class="onboard-art" src="icons/icon-192.png?v=2.3.1" alt="" width="96" height="96" decoding="async" />
+    <img class="onboard-art" src="icons/icon-192.png?v=2.4.0" alt="" width="96" height="96" decoding="async" />
     <h2>TRACK DECK · 오디오 드라마 보관함</h2>
     <p>구글 드라이브에 모아 둔 오디오 드라마를 이어 듣고, 좋아하는 대사를 구간으로 저장해 반복해요.</p>
     <div class="onboard-acts">
@@ -1556,7 +1556,7 @@ function toggleArt() {
   renderView({ refresh: true });
   if (workOpen) renderWorkPage(true);
   updateMediaSession();
-  toast(next ? '앨범아트를 숨겼어요 (일코 모드)' : '앨범아트를 다시 보여요');
+  toast(next ? '앨범아트를 숨겼어요' : '앨범아트를 다시 보여요');
 }
 
 function updateMini() {
@@ -2099,22 +2099,32 @@ async function scanSource(source, { force = false } = {}) {
   if (view === 'settings') renderSettings();
   try {
     const children = await drive.listFolder(source, source.folderId);
-    const folders = children.filter(isFolder).sort((a, b) => nat(a.name, b.name));
+    // v2.4: 폴더를 가리키는 바로가기도 작품 폴더로 취급한다.
+    //   - 표시 이름은 바로가기 자신의 이름(f.name)
+    //   - 작품 ID·folderId 는 실제 대상 폴더(resolveFolderId → targetId) — 같은 작품이 여러 경로로 겹쳐도 하나로 모인다
+    const seenFolders = new Set();
+    const folders = [];
+    for (const f of children.filter(isFolder).sort((a, b) => nat(a.name, b.name))) {
+      const id = resolveFolderId(f);
+      if (!id || seenFolders.has(id)) continue;
+      seenFolders.add(id);
+      folders.push({ f, id });
+    }
     const keep = new Set();
-    folders.forEach((f, i) => {
-      const prev = realStore.work(f.id);
+    folders.forEach(({ f, id }, i) => {
+      const prev = realStore.work(id);
       realStore.upsertWork({
-        id: f.id,
+        id,
         sourceId: source.id,
         name: (f.name || '').trim(),
-        folderId: f.id,
+        folderId: id,
         order: i,
         coverId: prev?.coverId || null,
         coverThumb: prev?.coverThumb || null,
         tracks: prev?.tracks || [],
         scannedAt: force ? 0 : (prev?.scannedAt || 0),
       });
-      keep.add(f.id);
+      keep.add(id);
     });
     realStore.pruneWorks(source.id, keep);
     realStore.updateSource(source.id, { lastSync: Date.now(), error: '' });
@@ -2170,33 +2180,44 @@ async function scanWork(work, { force = false } = {}) {
   const source = realStore.source(work.sourceId);
   if (!source) throw new DriveError('드라이브 연결이 없어요.');
   const prevDur = new Map((work.tracks || []).map((t) => [t.id, t.duration]));
-  const children = await drive.listFolder(source, work.folderId);
-  const subs = children.filter(isFolder).sort((a, b) => nat(a.name, b.name));
-  const direct = children.filter(isAudio).sort((a, b) => nat(a.name, b.name));
-  const directImg = children.find(isImage) || null;
-  let coverId = directImg?.id || null;
-  let coverThumb = hiResThumb(directImg?.thumbnailLink) || null;
+
+  // v2.4: 하위 폴더·파일 바로가기를 따라가며 재귀 탐색한다.
+  //   순환 바로가기(A→B→A)와 같은 파일의 중복은 drive.collectMedia 의 visited·seenFiles 가 막는다
+  const media = await drive.collectMedia(source, work.folderId);
 
   const pick = (f, sub) => ({
     id: f.id,
     name: prettyName(f.name),
-    sub,
+    sub: sub || null,
     size: Number(f.size) || 0,
     duration: prevDur.get(f.id) || 0,
   });
-  const tracks = direct.map((f) => pick(f, null));
 
-  for (const sf of subs) {
-    let kids = [];
-    try { kids = await drive.listFolder(source, sf.id); } catch (e) { if (e instanceof NeedsAuth) throw e; }
-    if (!coverId) {
-      const im = kids.find(isImage);
-      if (im) { coverId = im.id; coverThumb = hiResThumb(im.thumbnailLink) || null; }
-    }
-    kids.filter(isAudio).sort((a, b) => nat(a.name, b.name)).forEach((f) => tracks.push(pick(f, sf.name)));
+  // 그룹(하위 폴더) 순서: 본편(하위 폴더 없음) → 하위 폴더 이름 자연 정렬, 그룹 안은 파일 이름 자연 정렬
+  const groups = new Map();
+  for (const { file, sub } of media.tracks) {
+    const key = sub || '';
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(file);
+  }
+  const keys = Array.from(groups.keys()).sort((a, b) => {
+    if (a === b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    return nat(a, b);
+  });
+  const tracks = [];
+  for (const key of keys) {
+    groups.get(key).sort((a, b) => nat(a.name, b.name)).forEach((f) => tracks.push(pick(f, key || null)));
   }
 
-  realStore.updateWork(work.id, { tracks, scannedAt: Date.now(), folderCount: subs.length, coverId: coverId || null, coverThumb: coverThumb || null });
+  const coverFile = (media.images.find((im) => !im.sub) || media.images[0])?.file || null;
+  const coverId = coverFile?.id || null;
+  const coverThumb = hiResThumb(coverFile?.thumbnailLink) || null;
+
+  realStore.updateWork(work.id, {
+    tracks, scannedAt: Date.now(), folderCount: media.folderCount, coverId, coverThumb,
+  });
   realStore.save();
   return realStore.work(work.id);
 }

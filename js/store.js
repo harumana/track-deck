@@ -15,7 +15,7 @@ export const DEFAULTS = () => ({
   settings: {
     theme: 'system',      // system | light | dark
     skipSec: 15,          // 10 | 15 | 30 | 60
-    artHidden: false,     // 일코용 — 앨범아트 숨김
+    artHidden: false,     // 앨범아트 숨김
     viewMode: 'flow',     // flow(커버플로우) | grid(표지벽)
   },
   sources: [],

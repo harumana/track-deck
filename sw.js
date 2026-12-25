@@ -4,7 +4,7 @@
    - 이전 이름(DRAMA BOX)의 캐시와 지난 버전 캐시는 활성화 때 정리한다.
      (같은 오리진의 다른 앱 캐시는 건드리지 않는다)
 */
-const VERSION = '2.3.1';
+const VERSION = '2.4.0';
 const CACHE_PREFIX = 'track-deck-';
 const LEGACY_PREFIXES = ['drama-box-'];
 const CACHE = `${CACHE_PREFIX}v${VERSION}`;
