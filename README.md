@@ -1,10 +1,21 @@
-# DRAMA BOX v2.0
+# DRAMA BOX v2.1
 
 구글 드라이브에 모아 둔 **오디오 드라마**를 이어 듣고, 좋아하는 대사를 구간으로 저장하고, A↔B로 무한 반복하는 개인 보관함 PWA.
 
 - 앱: <https://harumana.github.io/drama-box/>
 - 설치: 아이폰 사파리에서 열고 **공유 → 홈 화면에 추가** (전체 화면 앱으로 실행돼요)
 - `01. 드씨`를 바로 붙이는 링크: `https://harumana.github.io/drama-box/?add=1P8jq23zjB5MFowoIGvVTeuDaoeZ99Mif&name=01.%20%EB%93%9C%EC%94%A8`
+
+## v2.1에서 고친 것
+
+- **커버플로우 스와이프**: 이제 표지(.flow-card) 위에서 직접 터치·드래그해도 좌우 카드가 넘어가요. 스와이프 직후 작품이 잘못 열리지 않게 click을 막고, 짧은 탭(이동 10px 미만)은 예전처럼 옆 카드 회전·가운데 카드 상세 열기로 동작합니다. `touch-action: pan-y` 보강.
+- **앨범 커버 로딩**: OAuth 드라이브도 서비스 워커 없이 표지를 그립니다.
+  - 작품 스캔 때 `thumbnailLink`의 고해상도 버전(`=s600`)을 `coverThumb`로 저장
+  - ① `coverThumb`을 먼저 표시 → 실패하면 ② `Authorization: Bearer`로 `alt=media` 원본을 직접 fetch 해 **Blob URL**로 표시(메모리 캐시, SW 미등록·토큰 미전달 상태에서도 동작)
+  - 토큰이 갱신·재연결되면 이전에 실패했던 커버를 자동으로 다시 불러오고, 실패한 `<img>`를 지우지 않고 `.cover-broken`으로 내려 재시도할 수 있게 했습니다
+  - 401 응답 시 `tokenFor(force)`가 실제로 토큰을 갱신하지 못하던 버그를 고쳤습니다
+- 표지 이미지가 없거나 불러오는 중일 때는 카드·타일·작품 헤더에 작품 제목이 들어간 타이포 표지를 보여 줍니다
+- `sw.js` `2.1.0` — 토큰 갱신 실패 시 캐시 토큰 정리·재요청 보강
 
 ## v2.0에서 달라진 것
 
@@ -59,7 +70,7 @@ UI/UX를 바닥부터 다시 설계했습니다 — **Apple Liquid Glass · 아�
 - **공유 드라이브(Shared Drive)** 지원 — 모든 Drive 요청에 `supportsAllDrives=true`, 목록에는 `includeItemsFromAllDrives=true`
 - 백업 JSON에서 **`apiKey` · `token` · `expiresAt` 제외**, 가져오기 **스키마 검증** · **`__proto__` 오염 차단**
 - **`safeUrl()` / `safeImgUrl()` + CSP**: `javascript:`·`data:text/html`·`data:image/svg+xml` 같은 주소는 화면에 넣지 않아요
-- 서비스워커 `sw.js` 버전(`2.0.0`)을 올려 구버전 캐시를 자동 교체
+- 서비스워커 `sw.js` 버전(`2.1.0`)을 올려 구버전 캐시를 자동 교체
 
 ## 개인정보
 

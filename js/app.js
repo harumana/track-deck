@@ -7,7 +7,7 @@
 import { Store } from './store.js';
 import {
   DriveHub, NeedsAuth, DriveError, BASE,
-  isAudio, isFolder, isImage, extractFolderId, DEFAULT_CLIENT_ID,
+  isAudio, isFolder, isImage, extractFolderId, DEFAULT_CLIENT_ID, hiResThumb,
 } from './drive.js';
 import { Player } from './player.js';
 import * as Cache from './cache.js';
@@ -22,7 +22,7 @@ const {
   safeUrl, safeImgUrl,
 } = U;
 
-const APP_VERSION = '2.0.0';
+const APP_VERSION = '2.1.0';
 const SAMPLE_KEY = 'dramabox.v1.sample';
 const SPEEDS = [0.75, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0];
 const TABS = ['library', 'bookmarks', 'queue', 'settings'];
@@ -42,6 +42,7 @@ let filterSource = 'all';
 let flowItems = [];
 let flowIndex = 0;
 let flowDrag = null;
+let flowClickSuppressUntil = 0;   // 스와이프 직후 따라오는 click 한 번을 먹지 않게
 const bmOpen = new Set();
 let bmSeeded = false;
 const scanning = new Set();
@@ -103,7 +104,7 @@ async function registerSW() {
     // updateViaCache:'none' — iOS Safari가 캐시한 sw.js를 쓰지 않고 항상 새로 받게 한다
     const reg = await navigator.serviceWorker.register(BASE + 'sw.js', { scope: BASE, updateViaCache: 'none' });
     drive.swReady();
-    reg.update?.().catch(() => {});
+    reg?.update?.().catch(() => {});
   } catch (e) { console.warn('sw', e); }
 }
 
@@ -159,6 +160,11 @@ function disableSample() {
    ========================================================= */
 function boot() {
   realStore.onSaveError = saveErrorToast;
+  drive.onTokenChanged = () => {
+    // 토큰이 갱신·재연결되면 실패했던 커버를 다시 불러오고 화면을 새로 그린다
+    clearCoverFailures();
+    scheduleRefresh();
+  };
   applyTheme();
   applyArt();
   setupPlayer();
@@ -311,26 +317,197 @@ function carouselItems() {
   return out;
 }
 
+/* =========================================================
+   앨범 커버 — OAuth 드라이브도 SW 없이 그린다
+   ---------------------------------------------------------
+   · 공개 폴더: API 키가 붙은 alt=media 주소를 <img src>로 바로 쓴다.
+   · OAuth: ① 고해상도 썸네일(coverThumb)을 먼저 시도 → 실패하면
+            ② Authorization: Bearer로 alt=media 원본을 fetch 해 blob URL로 그린다.
+            (googleapis는 CORS를 허용하므로 서비스 워커·토큰 전달에 기대지 않는다)
+   · 실패는 메모리에 기억해 두고 <img>를 지우지 않은 채 .cover-broken으로 내린다.
+     토큰이 갱신·재연결되면(clearCoverFailures) 다시 불러온다.
+   ========================================================= */
+const coverBlobs = new Map();       // `${sourceId}:${coverId}` → blob URL
+const coverPending = new Map();     // key → Promise<string|null>
+const coverFailed = new Set();      // key — 실패 기억
+const coverThumbFailed = new Set(); // 실패한 썸네일 주소
+let coverScrollBound = false;
+
+function coverKey(work) {
+  return work && work.coverId ? `${work.sourceId}:${work.coverId}` : '';
+}
+
 function coverSrc(work) {
   if (!work || !work.coverId) return '';
   const source = store.source(work.sourceId);
   if (!source || source.kind === 'sample') return '';
+  if (source.kind === 'oauth') {
+    const blob = coverBlobs.get(coverKey(work));
+    if (blob) return blob;
+    return (work.coverThumb && !coverThumbFailed.has(work.coverThumb) && safeImgUrl(work.coverThumb)) || '';
+  }
   try { return safeImgUrl(drive.imageUrl(source, work.coverId)); } catch { return ''; }
+}
+
+function coverImgHTML(work, { lazy = true } = {}) {
+  if (!work || !work.coverId || settings().artHidden) return '';
+  const source = store.source(work.sourceId);
+  if (!source || source.kind === 'sample') return '';
+  if (source.kind === 'public') {
+    const src = coverSrc(work);
+    return src ? `<img src="${esc(src)}" alt=""${lazy ? ' loading="lazy"' : ''} decoding="async" data-cover="public" />` : '';
+  }
+  const key = coverKey(work);
+  if (!key) return '';
+  if (coverFailed.has(key)) {
+    // 실패를 기억해 둔 상태 — <img>는 지우지 않고 숨겨 둔다(토큰 갱신·재연결 때 다시 불러온다)
+    return `<img alt="" hidden data-cover="oauth" data-cover-failed="1" data-cover-key="${esc(key)}" data-cover-id="${esc(work.coverId)}" data-cover-source="${esc(work.sourceId)}" />`;
+  }
+  const cached = coverBlobs.get(key);
+  if (cached) return `<img src="${esc(cached)}" alt="" decoding="async" data-cover="blob" data-cover-key="${esc(key)}" />`;
+  const thumb = work.coverThumb && !coverThumbFailed.has(work.coverThumb) ? safeImgUrl(work.coverThumb) : '';
+  const base = `data-cover="oauth" data-cover-key="${esc(key)}" data-cover-id="${esc(work.coverId)}" data-cover-source="${esc(work.sourceId)}"`;
+  if (thumb) return `<img src="${esc(thumb)}" alt="" decoding="async" ${base} data-cover-thumb="${esc(thumb)}" />`;
+  return `<img alt="" decoding="async" ${base} />`;
 }
 
 function coverHTML(work, extra = '') {
   const [c1, c2] = gradient(work);
-  const src = coverSrc(work);
-  const show = src && !settings().artHidden;
-  return `<span class="cover ${extra}" style="--c1:${c1};--c2:${c2}"><span class="initial">${esc(initialOf(work?.name))}</span>${show ? `<img src="${esc(src)}" alt="" loading="lazy" decoding="async" />` : ''}</span>`;
+  const name = work?.name || '';
+  // 실패를 기억해 둔 커버도 .cover-broken으로 남겨 재시도 가능한 상태임을 표시한다
+  const broken = work?.coverId && coverFailed.has(coverKey(work)) ? ' cover-broken' : '';
+  return `<span class="cover ${extra}${broken}" style="--c1:${c1};--c2:${c2}"><span class="initial">${esc(initialOf(name))}</span><span class="cover-name"><small>DRAMA BOX</small><b>${esc(name)}</b></span>${coverImgHTML(work)}</span>`;
 }
 
 function wireImgFallbacks(root) {
   $$('img', root).forEach((img) => {
     if (img.dataset.wired) return;
     img.dataset.wired = '1';
-    img.addEventListener('error', () => { img.remove(); }, { once: true });
+    img.addEventListener('error', () => onCoverError(img));
+    if (img.dataset.cover === 'oauth' && !img.getAttribute('src') && img.dataset.coverFailed !== '1') queueCoverLoad(img);
   });
+}
+
+function isCoverNearViewport(img) {
+  if (!img.isConnected) return false;
+  const r = img.getBoundingClientRect();
+  if (r.width === 0 && r.height === 0) return true;   // 숨겨진 화면(플레이어·다른 탭)은 필요할 때 쓰이므로 바로 받는다
+  const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+  return r.bottom > -500 && r.top < vh + 500;
+}
+
+function bindCoverScroll() {
+  if (coverScrollBound) return;
+  coverScrollBound = true;
+  let raf = 0;
+  window.addEventListener('scroll', () => {
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      $$('img[data-cover-waiting="1"]').forEach((img) => {
+        if (!img.isConnected || !isCoverNearViewport(img)) return;
+        delete img.dataset.coverWaiting;
+        img.dataset.coverLoading = '1';
+        loadCoverForImg(img);
+      });
+    });
+  }, { passive: true });
+}
+
+function queueCoverLoad(img) {
+  if (!img || img.dataset.coverLoading === '1' || img.dataset.coverWaiting === '1') return;
+  if (isCoverNearViewport(img)) { img.dataset.coverLoading = '1'; loadCoverForImg(img); }
+  else { img.dataset.coverWaiting = '1'; bindCoverScroll(); }
+}
+
+function markCoverBroken(img) {
+  const box = img.closest('.cover, .art, .mini-art');
+  if (box) box.classList.add('cover-broken');
+  img.removeAttribute('src');
+  img.hidden = true;
+}
+
+function onCoverError(img) {
+  if (img.dataset.coverThumb) {
+    // ① 썸네일 실패 → ② Bearer 원본으로 폴백 (같은 <img>에 blob URL을 붙인다)
+    coverThumbFailed.add(img.dataset.coverThumb);
+    delete img.dataset.coverThumb;
+    img.removeAttribute('src');
+    if (!coverFailed.has(img.dataset.coverKey || '')) {
+      img.dataset.coverLoading = '1';
+      loadCoverForImg(img);
+      return;
+    }
+  }
+  if (img.dataset.cover === 'blob' || img.dataset.cover === 'oauth') {
+    const key = img.dataset.coverKey || '';
+    const blob = coverBlobs.get(key);
+    if (blob) { try { URL.revokeObjectURL(blob); } catch {} coverBlobs.delete(key); }
+    if (key) coverFailed.add(key);
+  }
+  markCoverBroken(img);
+}
+
+function fetchCoverBlob(sourceId, fileId, key) {
+  if (coverBlobs.has(key)) return Promise.resolve(coverBlobs.get(key));
+  if (coverPending.has(key)) return coverPending.get(key);
+  const source = realStore.source(sourceId);
+  if (!source) return Promise.resolve(null);
+  const p = (async () => {
+    try {
+      const blob = await drive.fetchImageBlob(source, fileId);
+      if (!blob || !blob.size) throw new Error('empty cover');
+      const url = URL.createObjectURL(blob);
+      coverBlobs.set(key, url);
+      coverFailed.delete(key);
+      return url;
+    } catch (e) {
+      coverFailed.add(key);
+      if (e instanceof NeedsAuth) console.warn('cover needs auth', sourceId);
+      return null;
+    } finally {
+      coverPending.delete(key);
+    }
+  })();
+  coverPending.set(key, p);
+  return p;
+}
+
+function loadCoverForImg(img) {
+  const key = img.dataset.coverKey;
+  const sourceId = img.dataset.coverSource;
+  const fileId = img.dataset.coverId;
+  if (!key || !sourceId || !fileId) { markCoverBroken(img); return; }
+  fetchCoverBlob(sourceId, fileId, key).then((url) => {
+    if (!url) { if (img.isConnected) markCoverBroken(img); return; }
+    if (!img.isConnected) return;
+    const box = img.closest('.cover, .art, .mini-art');
+    if (box) box.classList.remove('cover-broken');
+    img.hidden = false;
+    img.dataset.cover = 'blob';
+    img.src = url;
+    // 같은 작품의 다른 표지(플레이어 아트·미니 플레이어)도 같이 바꾼다
+    if (player?.current?.work && coverKey(player.current.work) === key) {
+      updatePlayerUI();
+      updateMini();
+    }
+  });
+}
+
+function clearCoverFailures(sourceId = '') {
+  if (!sourceId) { coverFailed.clear(); coverThumbFailed.clear(); return; }
+  for (const k of [...coverFailed]) if (k.startsWith(sourceId + ':')) coverFailed.delete(k);
+  for (const k of [...coverPending]) if (k.startsWith(sourceId + ':')) coverPending.delete(k);
+  coverThumbFailed.clear();
+}
+
+function dropCoverCache(sourceId = '') {
+  for (const [k, url] of [...coverBlobs]) {
+    if (sourceId && !k.startsWith(sourceId + ':')) continue;
+    try { URL.revokeObjectURL(url); } catch {}
+    coverBlobs.delete(k);
+  }
+  clearCoverFailures(sourceId);
 }
 
 function workMeta(work) {
@@ -500,20 +677,46 @@ function setFlow(i) {
   paintFlowCap();
 }
 
+const FLOW_TAP_SLOP = 10;      // 이보다 적게 움직이면 '짧은 탭'
+const FLOW_SWIPE_MIN = 28;     // 좌우로 이 폭을 넘겨 끌면 다음 작품으로
+
 function bindFlowDrag(stage) {
   stage.addEventListener('pointerdown', (e) => {
-    if (e.target.closest('.flow-card')) return;
-    flowDrag = { x: e.clientX, y: e.clientY };
-    try { stage.setPointerCapture(e.pointerId); } catch {}
+    if (e.isPrimary === false) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    flowClickSuppressUntil = 0;
+    // 표지(.flow-card) 위던 빈 여백이던 어디서든 스와이프를 추적한다
+    flowDrag = { id: e.pointerId, x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, swiped: false, captured: false };
   });
-  stage.addEventListener('pointerup', (e) => {
-    if (!flowDrag) return;
-    const dx = e.clientX - flowDrag.x;
-    const dy = e.clientY - flowDrag.y;
+  stage.addEventListener('pointermove', (e) => {
+    const d = flowDrag;
+    if (!d || e.pointerId !== d.id) return;
+    d.lastX = e.clientX;
+    d.lastY = e.clientY;
+    const dx = e.clientX - d.x;
+    const dy = e.clientY - d.y;
+    if (Math.abs(dx) > FLOW_TAP_SLOP || Math.abs(dy) > FLOW_TAP_SLOP) d.swiped = true;
+    // 가로로 끌기 시작하면 포인터를 스테이지가 잡아 카드 밖으로 나가도 놓치지 않는다
+    if (!d.captured && Math.abs(dx) > FLOW_TAP_SLOP && Math.abs(dx) > Math.abs(dy)) {
+      d.captured = true;
+      try { stage.setPointerCapture(e.pointerId); } catch {}
+    }
+  });
+  const finish = (e, cancelled) => {
+    const d = flowDrag;
+    if (!d || (e && e.pointerId !== undefined && e.pointerId !== d.id)) return;
     flowDrag = null;
-    if (Math.abs(dx) > 34 && Math.abs(dx) > Math.abs(dy)) setFlow(flowIndex + (dx < 0 ? 1 : -1));
-  });
-  stage.addEventListener('pointercancel', () => { flowDrag = null; });
+    if (!d.swiped) return;                  // 짧은 탭 → 기존 flow-card click(옆 카드 회전/가운데 상세)
+    const ex = cancelled ? d.lastX : e.clientX;
+    const ey = cancelled ? d.lastY : e.clientY;
+    const dx = ex - d.x;
+    const dy = ey - d.y;
+    flowClickSuppressUntil = Date.now() + 450;   // 스와이프 끝에 따라오는 click으로 작품이 열리지 않게
+    if (cancelled || Math.abs(dx) <= Math.abs(dy)) return;   // 세로 끌기·취소는 스와이프가 아니다
+    if (Math.abs(dx) > FLOW_SWIPE_MIN) setFlow(flowIndex + (dx < 0 ? 1 : -1));
+  };
+  stage.addEventListener('pointerup', (e) => finish(e, false));
+  stage.addEventListener('pointercancel', (e) => finish(e, true));
   stage.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowLeft') { e.preventDefault(); setFlow(flowIndex - 1); }
     else if (e.key === 'ArrowRight') { e.preventDefault(); setFlow(flowIndex + 1); }
@@ -911,16 +1114,13 @@ function updatePlayerUI() {
   art.style.setProperty('--c2', c2);
   const hidden = !!settings().artHidden;
   $('#artWrap').classList.toggle('off', hidden);
-  const src = coverSrc(work);
-  if (src && !hidden) {
-    if (art.dataset.src !== src) {
-      art.innerHTML = `<img src="${esc(src)}" alt="" />`;
-      art.dataset.src = src;
-      wireImgFallbacks(art);
-    }
-  } else if (art.dataset.src !== '') {
-    art.innerHTML = `<span class="initial">${esc(initialOf(work.name))}</span>`;
-    art.dataset.src = '';
+  const artKey = `${work.id}|${work.coverId || ''}|${hidden ? 'h' : 'a'}|${coverBlobs.get(coverKey(work)) ? 'b' : 'n'}`;
+  if (art.dataset.artKey !== artKey) {
+    art.dataset.artKey = artKey;
+    art.classList.remove('cover-broken');
+    const imgHtml = hidden ? '' : coverImgHTML(work, { lazy: false });
+    art.innerHTML = imgHtml || `<span class="initial">${esc(initialOf(work.name))}</span>`;
+    wireImgFallbacks(art);
   }
   const btnArt = $('#btnArt');
   btnArt.setAttribute('aria-pressed', String(!hidden));
@@ -1184,16 +1384,14 @@ function updateMini() {
   const artEl = $('#miniArt');
   artEl.style.setProperty('--c1', c1);
   artEl.style.setProperty('--c2', c2);
-  const src = coverSrc(item.work);
-  if (src && !settings().artHidden) {
-    if (artEl.dataset.src !== src) {
-      artEl.innerHTML = `<img src="${esc(src)}" alt="" />`;
-      artEl.dataset.src = src;
-      wireImgFallbacks(artEl);
-    }
-  } else if (artEl.dataset.src !== '') {
-    artEl.innerHTML = `<span>${esc(initialOf(item.work.name))}</span>`;
-    artEl.dataset.src = '';
+  const hidden = !!settings().artHidden;
+  const miniKey = `${item.work.id}|${item.work.coverId || ''}|${hidden ? 'h' : 'a'}|${coverBlobs.get(coverKey(item.work)) ? 'b' : 'n'}`;
+  if (artEl.dataset.artKey !== miniKey) {
+    artEl.dataset.artKey = miniKey;
+    artEl.classList.remove('cover-broken');
+    const imgHtml = hidden ? '' : coverImgHTML(item.work, { lazy: false });
+    artEl.innerHTML = imgHtml || `<span>${esc(initialOf(item.work.name))}</span>`;
+    wireImgFallbacks(artEl);
   }
   const d = player.duration || 0;
   const bar = $('#miniBar');
@@ -1721,6 +1919,7 @@ async function scanSource(source, { force = false } = {}) {
         folderId: f.id,
         order: i,
         coverId: prev?.coverId || null,
+        coverThumb: prev?.coverThumb || null,
         tracks: prev?.tracks || [],
         scannedAt: force ? 0 : (prev?.scannedAt || 0),
       });
@@ -1729,6 +1928,7 @@ async function scanSource(source, { force = false } = {}) {
     realStore.pruneWorks(source.id, keep);
     realStore.updateSource(source.id, { lastSync: Date.now(), error: '' });
     realStore.save();
+    clearCoverFailures(source.id);
     scheduleRefresh();
     scanWorksInBackground(realStore.worksOf(source.id), { force }).catch(() => {});
   } catch (e) {
@@ -1782,7 +1982,9 @@ async function scanWork(work, { force = false } = {}) {
   const children = await drive.listFolder(source, work.folderId);
   const subs = children.filter(isFolder).sort((a, b) => nat(a.name, b.name));
   const direct = children.filter(isAudio).sort((a, b) => nat(a.name, b.name));
-  let coverId = (children.find(isImage) || {}).id || null;
+  const directImg = children.find(isImage) || null;
+  let coverId = directImg?.id || null;
+  let coverThumb = hiResThumb(directImg?.thumbnailLink) || null;
 
   const pick = (f, sub) => ({
     id: f.id,
@@ -1798,12 +2000,12 @@ async function scanWork(work, { force = false } = {}) {
     try { kids = await drive.listFolder(source, sf.id); } catch (e) { if (e instanceof NeedsAuth) throw e; }
     if (!coverId) {
       const im = kids.find(isImage);
-      if (im) coverId = im.id;
+      if (im) { coverId = im.id; coverThumb = hiResThumb(im.thumbnailLink) || null; }
     }
     kids.filter(isAudio).sort((a, b) => nat(a.name, b.name)).forEach((f) => tracks.push(pick(f, sf.name)));
   }
 
-  realStore.updateWork(work.id, { tracks, scannedAt: Date.now(), folderCount: subs.length, coverId: coverId || null });
+  realStore.updateWork(work.id, { tracks, scannedAt: Date.now(), folderCount: subs.length, coverId: coverId || null, coverThumb: coverThumb || null });
   realStore.save();
   return realStore.work(work.id);
 }
@@ -1881,6 +2083,7 @@ function addSourceSheet(prefill = {}) {
         const probe = { id: editId, kind: 'public', apiKey, folderId: existing.folderId };
         await drive.listFolder(probe, existing.folderId);
         realStore.updateSource(editId, { apiKey, label: label || existing.label, error: '' });
+        clearCoverFailures(editId);
         closeSheet();
         toast('키를 저장했어요. 작품을 읽어 오는 중…');
         scanSource(realStore.source(editId), { force: true });
@@ -1952,7 +2155,7 @@ function openWorkMenu() {
   const rescan = el.querySelector('[data-m="rescan"]');
   if (rescan) rescan.onclick = async () => {
     closeSheet();
-    try { await scanWork(work, { force: true }); toast('새로 읽었어요'); } catch (e) { handleDriveError(e); }
+    try { await scanWork(work, { force: true }); clearCoverFailures(work.sourceId); toast('새로 읽었어요'); } catch (e) { handleDriveError(e); }
     if (workOpen) renderWorkPage();
     renderView({ refresh: true });
   };
@@ -2029,6 +2232,7 @@ async function importBackup() {
           ? `백업을 불러왔어요 (손상된 항목 ${summary.dropped}개는 건넜어요). 드라이브를 다시 연결해 주세요.`
           : '백업을 불러왔어요. 드라이브를 다시 연결해 주세요.');
         drive.restoreTokens();
+        dropCoverCache();
         autoSync();
       } catch (e) {
         toast(e.message || '불러오지 못했어요.', { error: true });
@@ -2046,6 +2250,7 @@ async function resetAll() {
   if (!ok) return;
   realStore.reset();
   closeSheet();
+  dropCoverCache();
   sampleMode = false; store = realStore; flowIndex = 0; bmSeeded = false; bmOpen.clear();
   if (player) player.clearQueue();
   applyTheme();
@@ -2119,6 +2324,7 @@ function bindGlobal() {
       case 'filter': filterSource = id; flowIndex = 0; renderView({ refresh: true }); break;
 
       case 'flow-card': {
+        if (Date.now() < flowClickSuppressUntil) { flowClickSuppressUntil = 0; break; }
         const i = Number(t.dataset.i);
         if (i === flowIndex) { const w = flowItems[flowIndex]; if (w) openWorkScreen(w.id); }
         else setFlow(i);
@@ -2231,6 +2437,7 @@ function bindGlobal() {
         });
         if (!ok) break;
         drive.disconnectAccount(id);
+        dropCoverCache(id);
         realStore.removeSource(id);
         renderView({ refresh: true });
         toast('연결을 해제했어요');

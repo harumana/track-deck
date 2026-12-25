@@ -83,6 +83,17 @@ function cleanTrack(raw) {
   };
 }
 
+const cleanThumb = (v) => {
+  const s = typeof v === 'string' ? v.slice(0, 600) : '';
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'https:') return null;
+    if (!/(^|\.)(googleusercontent\.com|googleapis\.com)$/i.test(u.hostname)) return null;
+    return s;
+  } catch { return null; }
+};
+
 function cleanWork(raw, key) {
   if (!isPlainObject(raw)) return null;
   const id = asString(raw.id, 300) || asString(key, 300);
@@ -95,6 +106,7 @@ function cleanWork(raw, key) {
     folderId: DRIVE_ID.test(asString(raw.folderId, 300)) ? asString(raw.folderId, 300) : id,
     order: asNumber(raw.order, 0),
     coverId: DRIVE_ID.test(asString(raw.coverId, 300)) ? asString(raw.coverId, 300) : null,
+    coverThumb: cleanThumb(raw.coverThumb),
     tracks,
     scannedAt: asNumber(raw.scannedAt, 0),
     folderCount: asNumber(raw.folderCount, 0),

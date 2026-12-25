@@ -39,6 +39,15 @@ export function isImage(f) {
   return /\.(png|jpe?g|webp|gif|avif|heic)$/i.test(f.name || '');
 }
 
+/** Drive 썸네일 링크(기본 =s220)를 카드·플레이어에 쓸 고해상도(=s600)로 바꾼다 */
+export function hiResThumb(url, size = 600) {
+  const raw = String(url || '').trim();
+  if (!/^https:\/\//i.test(raw)) return '';
+  return raw
+    .replace(/(=s)\d+(-[a-z]+)?$/i, (m, p, suf) => `${p}${size}${suf || ''}`)
+    .replace(/(=w)\d+(-h)\d+/i, (m, a, b) => `${a}${size}${b}${size}`);
+}
+
 export function extractFolderId(input) {
   const text = String(input || '').trim();
   if (!text) return '';
@@ -71,7 +80,13 @@ export class DriveHub {
     this.gisPromise = null;
     this.chain = Promise.resolve();     // 토큰 요청은 한 번에 하나씩
     this.sw = null;
+    this.onTokenChanged = null;         // 토큰 갱신·재연결·해제를 화면에 알린다 (실패했던 커버 다시 불러오기용)
     this._bindSW();
+  }
+
+  _notifyToken(sourceId) {
+    if (typeof this.onTokenChanged !== 'function') return;
+    try { this.onTokenChanged(sourceId); } catch {}
   }
 
   /* ---------- service worker token bridge ---------- */
@@ -105,11 +120,21 @@ export class DriveHub {
     if (!reg) {
       reg = await Promise.race([
         navigator.serviceWorker.ready.catch(() => null),
-        new Promise((resolve) => setTimeout(() => resolve(null), 1500)),
+        new Promise((resolve) => setTimeout(() => resolve(null), 2500)),
       ]);
+      if (reg) this.sw = reg;
     }
-    const worker = reg && (reg.active || navigator.serviceWorker.controller);
-    if (!worker) return;
+    const worker = (reg && reg.active) || navigator.serviceWorker.controller;
+    if (!worker) {
+      // SW가 아직 활성화 전이면 controller가 잡히는 순간 한 번 더 보낸다
+      try {
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+          const src = this.store.source(source.id);
+          if (src) this.pushToken(src);
+        }, { once: true });
+      } catch {}
+      return;
+    }
     try { worker.postMessage({ type: 'drama-token', sourceId: source.id, token: source.token || '' }); } catch {}
   }
 
@@ -188,24 +213,23 @@ export class DriveHub {
     return !!(source.token && Date.now() < source.expiresAt - 30_000);
   }
 
-  /** 유효한 토큰 확보 — 만료면 조용히 갱신, 그래도 안 되면 재연결 필요 */
+  /** 유효한 토큰 확보 — 만료거나 force(401 응답)면 조용히 갱신, 그래도 안 되면 재연결 필요 */
   async tokenFor(sourceId, { force = false } = {}) {
     const source = this.store.source(sourceId);
     if (!source || source.kind !== 'oauth') throw new NeedsAuth('계정 연결 정보를 찾을 수 없어요.');
     if (!force && this._connected(source)) return source.token;
-    if (!this._connected(source)) {
-      try {
-        const { token, expiresAt } = await this._requestToken({ prompt: '', hint: source.email || '' });
-        this.store.updateSource(source.id, { token, expiresAt });
-        if (!source.email) {
-          const info = await this.about(token);
-          if (info.email) this.store.updateSource(source.id, { email: info.email, name: info.name });
-        }
-        await this.pushToken(this.store.source(source.id));
-        return token;
-      } catch (e) {
-        if (!(e instanceof NeedsAuth)) throw e;
+    try {
+      const { token, expiresAt } = await this._requestToken({ prompt: '', hint: source.email || '' });
+      this.store.updateSource(source.id, { token, expiresAt });
+      if (!source.email) {
+        const info = await this.about(token);
+        if (info.email) this.store.updateSource(source.id, { email: info.email, name: info.name });
       }
+      await this.pushToken(this.store.source(source.id));
+      this._notifyToken(source.id);
+      return token;
+    } catch (e) {
+      if (!(e instanceof NeedsAuth)) throw e;
     }
     throw new NeedsAuth('연결이 만료됐어요. 드라이브 탭에서 다시 연결해 주세요.');
   }
@@ -221,6 +245,7 @@ export class DriveHub {
       name: info.name || source.name,
     });
     await this.pushToken(this.store.source(sourceId));
+    this._notifyToken(sourceId);
     return this.store.source(sourceId);
   }
 
@@ -232,6 +257,7 @@ export class DriveHub {
     } catch {}
     this.store.updateSource(sourceId, { token: '', expiresAt: 0 });
     this.pushToken(this.store.source(sourceId));
+    this._notifyToken(sourceId);
   }
 
   async restoreTokens() {
@@ -317,6 +343,17 @@ export class DriveHub {
 
   /** 토큰이 필요한 파일을 앱에서 직접 내려받을 때 (폴백·백업용) */
   async blob(source, fileId) {
+    const res = await this.api(source, `${API}/files/${encodeURIComponent(fileId)}?${qs({ alt: 'media', supportsAllDrives: 'true' })}`);
+    return res.blob();
+  }
+
+  /**
+   * 앨범 커버 이미지를 Authorization: Bearer 헤더로 직접 받는다.
+   * 서비스 워커(_drive 프록시)를 거치지 않으므로 SW 미등록·미제어·토큰 미전달 상태에서도 동작한다.
+   * 401이면 api()가 토큰을 갱신해 한 번 더 시도한다.
+   */
+  async fetchImageBlob(source, fileId) {
+    if (!source || !fileId) throw new DriveError('커버 정보를 찾을 수 없어요.', 400);
     const res = await this.api(source, `${API}/files/${encodeURIComponent(fileId)}?${qs({ alt: 'media', supportsAllDrives: 'true' })}`);
     return res.blob();
   }

@@ -2,7 +2,7 @@
    - 앱 껍데기는 오프라인 캐시
    - /_drive/<source>/<file> 는 구글 드라이브로 토큰을 붙여 Range 그대로 중계 (시크 가능)
 */
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 const CACHE = `drama-box-v${VERSION}`;
 const SHELL = [
   './',
@@ -51,6 +51,7 @@ self.addEventListener('message', (event) => {
 
 async function askToken(sourceId, force = false) {
   if (!force && tokens.get(sourceId)) return tokens.get(sourceId);
+  if (force) tokens.delete(sourceId);
   let list = [];
   try { list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true }); } catch { list = []; }
   for (const client of list) {
@@ -93,8 +94,10 @@ async function proxyDrive(request, url) {
   try {
     upstream = await fetch(target, { headers: makeHeaders(token), cache: 'no-store' });
     if (upstream.status === 401) {
+      // 만료된 토큰 — 페이지에 강제 갱신을 요청하고 새 토큰으로 한 번 더 시도한다
       token = await askToken(sourceId, true);
       if (token) upstream = await fetch(target, { headers: makeHeaders(token), cache: 'no-store' });
+      if (!upstream || upstream.status === 401) tokens.delete(sourceId);
     }
   } catch (e) {
     return new Response('upstream error', { status: 502 });
