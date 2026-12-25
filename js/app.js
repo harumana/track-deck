@@ -24,7 +24,7 @@ const {
   safeUrl, safeImgUrl,
 } = U;
 
-const APP_VERSION = '2.4.0';
+const APP_VERSION = '2.4.1';
 const SAMPLE_KEY = 'dramabox.v1.sample';   // 이전 이름(DRAMA BOX) 때의 키 그대로 — 샘플 모드 기록도 유지
 const SPEEDS = [0.75, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0];
 const TABS = ['library', 'bookmarks', 'queue', 'settings'];
@@ -265,7 +265,7 @@ function renderTopbar() {
 
   el.innerHTML = `
     <div class="topbar-row">
-      <span class="brand"><img class="brand-mark" src="icons/icon-192.png?v=2.4.0" alt="" width="24" height="24" decoding="async" />TRACK DECK</span>
+      <span class="brand"><img class="brand-mark" src="icons/icon-192.png?v=2.4.1" alt="" width="24" height="24" decoding="async" />TRACK DECK</span>
       <div class="topbar-actions">${actions}</div>
     </div>
     <h1 class="big-title">${TITLES[view]}</h1>
@@ -439,7 +439,7 @@ function isCoverNearViewport(img) {
   if (!img.isConnected) return false;
   // 커버플로우에서 화면에 보이는 카드(가운데·양옆)만 먼저 불러온다
   const flowCard = img.closest('.flow-card');
-  if (flowCard && !flowCard.classList.contains('on') && !flowCard.classList.contains('side')) return false;
+  if (flowCard && !flowCard.classList.contains('on') && !flowCard.classList.contains('near')) return false;
   let r = img.getBoundingClientRect();
   if (r.width === 0 && r.height === 0) {
     // src가 없는 placeholder <img>는 CSS(.cover img:not([src]){display:none})로 상자가 없다
@@ -479,7 +479,7 @@ function queueCoverLoad(img) {
 
 /** 커버플로우를 넘겨 가운데·양옆이 바뀌면 그 카드의 커버를 바로 불러온다 */
 function queueNearFlowCovers() {
-  $$('.flow-card.on img[data-cover], .flow-card.side img[data-cover]').forEach((img) => {
+  $$('.flow-card.on img[data-cover], .flow-card.near img[data-cover]').forEach((img) => {
     const kind = img.dataset.cover;
     if (kind !== 'oauth' && kind !== 'apic') return;
     if (img.getAttribute('src') || img.dataset.coverLoading === '1' || img.dataset.coverFailed === '1') return;
@@ -720,7 +720,7 @@ function findResume(work) {
 
 function onboardHTML() {
   return `<section class="onboard">
-    <img class="onboard-art" src="icons/icon-192.png?v=2.4.0" alt="" width="96" height="96" decoding="async" />
+    <img class="onboard-art" src="icons/icon-192.png?v=2.4.1" alt="" width="96" height="96" decoding="async" />
     <h2>TRACK DECK · 오디오 드라마 보관함</h2>
     <p>구글 드라이브에 모아 둔 오디오 드라마를 이어 듣고, 좋아하는 대사를 구간으로 저장해 반복해요.</p>
     <div class="onboard-acts">
@@ -811,7 +811,20 @@ function layoutFlow() {
   if (!stage) return;
   const cards = $$('.flow-card', stage);
   const w = stage.clientWidth || 354;
-  const dx = Math.round(Math.min(140, Math.max(102, w * 0.29)));
+  // v2.4.1: 가운데 1장 + 좌우 3장씩 = 7장이 한눈에 겹쳐 보이도록 간격을 좁혔다.
+  //  · 가로 위치는 스테이지 폭에 비례 — 모바일 354px: 51 / 90 / 125px, 데스크톱 524px: 76 / 133 / 184px
+  //  · 멀어질수록 회전각은 커지고(22→30→36°), 크기·높이(z)·불투명도는 작아진다.
+  //  · |offset| >= 4 는 숨김(o = 0) — 스와이프하면 3번째 자리로 들어오며 나타난다.
+  const d1 = Math.round(w * 0.145);
+  const d2 = Math.round(w * 0.253);
+  const d3 = Math.round(w * 0.352);
+  const FLOW_PRESET = [
+    { x: 0, z: 60, ry: 0, s: 1, o: 1 },
+    { x: d1, z: -8, ry: 22, s: 0.88, o: 1 },
+    { x: d2, z: -34, ry: 30, s: 0.8, o: 0.94 },
+    { x: d3, z: -58, ry: 36, s: 0.72, o: 0.86 },
+    { x: d3, z: -80, ry: 42, s: 0.64, o: 0 },
+  ];
   const n = cards.length;
   cards.forEach((el) => {
     const i = Number(el.dataset.i);
@@ -821,20 +834,21 @@ function layoutFlow() {
       if (off < -n / 2) off += n;
     }
     const a = Math.abs(off);
+    const p = FLOW_PRESET[Math.min(a, 4)];
+    const dir = off < 0 ? -1 : (off > 0 ? 1 : 0);
+    const x = dir * p.x;
+    const ry = -dir * p.ry;
     el.classList.toggle('on', a === 0);
     el.classList.toggle('side', a === 1);
-    el.classList.toggle('near', a <= 1);
-    let x = 0, z = 60, ry = 0, s = 1, o = 1;
-    if (off === -1) { x = -dx; z = -14; ry = 32; s = 0.86; }
-    else if (off === 1) { x = dx; z = -14; ry = -32; s = 0.86; }
-    else if (a >= 2) { x = off < 0 ? -dx : dx; z = -60; ry = off < 0 ? 32 : -32; s = 0.8; o = 0; }
+    el.classList.toggle('far', a >= 2 && a <= 3);
+    el.classList.toggle('near', a <= 3);
     el.style.setProperty('--x', `${x}px`);
-    el.style.setProperty('--z', `${z}px`);
+    el.style.setProperty('--z', `${p.z}px`);
     el.style.setProperty('--ry', `${ry}deg`);
-    el.style.setProperty('--s', String(s));
-    el.style.opacity = String(o);
+    el.style.setProperty('--s', String(p.s));
+    el.style.opacity = String(p.o);
     el.style.zIndex = String(a === 0 ? 30 : Math.max(1, 20 - a));
-    el.setAttribute('aria-hidden', a <= 1 ? 'false' : 'true');
+    el.setAttribute('aria-hidden', a <= 3 ? 'false' : 'true');
     if (a === 0) el.setAttribute('aria-current', 'true'); else el.removeAttribute('aria-current');
   });
 }

@@ -205,7 +205,7 @@ def main():
         check("onboard_shown_when_empty", pg.locator(".onboard").count() == 1)
         brand = pg.evaluate("({title: document.title, brand: document.querySelector('.brand')?.textContent?.trim() || '', onboard: document.querySelector('.onboard h2')?.textContent?.trim() || '', version: window.DRAMA.version})")
         check("brand_track_deck", brand["title"] == "TRACK DECK" and brand["brand"] == "TRACK DECK" and "TRACK DECK" in brand["onboard"], brand)
-        check("app_version_2_4_0", brand["version"] == "2.4.0", brand["version"])
+        check("app_version_2_4_0", brand["version"] == "2.4.1", brand["version"])
         report["shots"].append(shot(pg, "_debug_onboard.png"))
         # 온보딩: '01. 드씨 연결' → 연결 시트에 이름이 미리 채워진다 · 닫기
         pg.locator('[data-act="connect-jjoo"]').click()
