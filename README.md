@@ -1,4 +1,4 @@
-# TRACK DECK v2.3 (트랙덱)
+# TRACK DECK v2.3.1 (트랙덱)
 
 구글 드라이브에 모아 둔 **오디오 드라마**를 이어 듣고, 좋아하는 대사를 구간으로 저장하고, A↔B로 무한 반복하는 개인 보관함 PWA.
 구 **DRAMA BOX**가 이름과 주소를 바꿔 **TRACK DECK**(저장소 `harumana/track-deck`)으로 옮겨 왔어요.
@@ -6,6 +6,15 @@
 - 앱: <https://harumana.github.io/track-deck/>
 - 설치: 아이폰 사파리에서 열고 **공유 → 홈 화면에 추가** (전체 화면 앱으로 실행돼요)
 - `01. 드씨`를 바로 붙이는 링크: `https://harumana.github.io/track-deck/?add=1P8jq23zjB5MFowoIGvVTeuDaoeZ99Mif&name=01.%20%EB%93%9C%EC%94%A8`
+
+## v2.3.1에서 달라진 것 — 새 앱 아이콘(라벤더 그레이 + 화이트)
+
+- 앱 아이콘을 **라벤더 그레이 바탕 + 화이트 헤드폰·겹친 덱 카드·뮤트 퍼플 파형**(`downloads/track_deck/combo3_lavender.png`, 1024×1024)으로 전면 교체했어요
+- `icons/` 전부 재생성: `icon-1024`·`icon-512`·`icon-256`·`icon-192`·`icon-180`·`apple-touch-icon`(180, 알파 없는 풀블리드 RGB)·`favicon-32`·`icon.svg`(512 PNG 내장)
+- `icons/icon-maskable-512.png` 신설 — 안드로이드 maskable 용, 심볼을 86%로 줄여 라벤더 그레이(`#D8D4E5`, 원본 가장자리 실측색)로 패딩
+- 상단 좌상단 브랜드 마크·온보딩 상단 큰 마크도 인라인 `wave` 아이콘에서 새 `icons/icon-192.png`로 교체
+- `manifest.webmanifest` 아이콘 `src`·`index.html` 자산에 `?v=2.3.1`, `sw.js` `2.3.1` — 캐시 이름 `track-deck-v2.3.1`
+- 저장 데이터(`localStorage` `dramabox.v1`, IndexedDB `drama-box`·`playCache`·`coverCache`)는 그대로예요
 
 ## v2.3에서 달라진 것 — MP3 내장 앨범 커버 자동 추출
 

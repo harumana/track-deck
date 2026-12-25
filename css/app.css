@@ -123,8 +123,7 @@ img { max-width: 100%; }
 .topbar { padding: calc(env(safe-area-inset-top) + 16px) 20px 8px; }
 .topbar-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 40px; }
 .brand { display: inline-flex; align-items: center; gap: 7px; font-size: 11px; font-weight: 800; letter-spacing: .14em; color: var(--muted); }
-.brand-mark { width: 24px; height: 24px; border-radius: 8px; background: var(--accent); color: #fff; display: grid; place-items: center; box-shadow: 0 4px 10px color-mix(in srgb, var(--accent) 38%, transparent); }
-.brand-mark .ic { width: 15px; height: 15px; stroke-width: 2; }
+.brand-mark { width: 24px; height: 24px; border-radius: 7px; display: block; object-fit: cover; background: #D8D4E5; box-shadow: 0 4px 10px rgba(92, 80, 134, .28); }
 .topbar-actions { display: flex; align-items: center; gap: 8px; }
 .glass-btn {
   width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center;
@@ -235,11 +234,9 @@ img { max-width: 100%; }
 /* ---------- 온보딩 ---------- */
 .onboard { padding: 22px 4px 8px; text-align: center; }
 .onboard-art {
-  width: 96px; height: 96px; border-radius: 32px; margin: 0 auto 20px; display: grid; place-items: center;
-  background: linear-gradient(150deg, color-mix(in srgb, var(--accent) 90%, #fff), color-mix(in srgb, var(--accent) 55%, #6d4aff));
-  color: #fff; box-shadow: 0 22px 44px color-mix(in srgb, var(--accent) 34%, transparent), inset 0 1px 0 rgba(255, 255, 255, .4);
+  width: 96px; height: 96px; border-radius: 28px; margin: 0 auto 20px; display: block; object-fit: cover;
+  background: #D8D4E5; box-shadow: 0 22px 44px rgba(92, 80, 134, .30), 0 2px 6px rgba(92, 80, 134, .14);
 }
-.onboard-art .ic { width: 44px; height: 44px; stroke-width: 1.8; }
 .onboard h2 { font-size: 25px; font-weight: 800; letter-spacing: -.035em; }
 .onboard > p { font-size: 14px; color: var(--muted); line-height: 1.68; margin: 10px auto 22px; max-width: 300px; }
 .onboard-acts { display: flex; flex-direction: column; gap: 10px; max-width: 340px; margin: 0 auto; }

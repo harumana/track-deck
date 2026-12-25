@@ -1,74 +1,93 @@
 #!/usr/bin/env python3
-"""TRACK DECK(구 DRAMA BOX) 앱 아이콘 생성 — 그라데이션 헤드폰 + 재생 삼각형."""
-from PIL import Image, ImageDraw
+"""TRACK DECK 앱 아이콘 생성 — 새 공식 아이콘(라벤더 그레이 + 화이트 헤드폰·겹친 덱 카드·뮤트 퍼플 파형).
+
+원본: downloads/track_deck/combo3_lavender.png (1024×1024 풀블리드 RGB)
+사용: python3 tools/make_icons.py [원본.png]
+  · 원본을 주면 icons/icon-1024.png(마스터)로 저장한 뒤 모든 크기를 다시 만든다
+  · 원본을 안 주면 이미 저장된 icons/icon-1024.png를 마스터로 쓴다
+  · 모든 PNG는 풀블리드 RGB(투명 알파 없음) — iOS apple-touch-icon 규칙과 동일
+  · maskable 은 중앙 심볼이 잘리지 않게 라벤더 그레이 배경으로 여백을 두고 패딩
+  · icon.svg 는 512 PNG를 data URI로 품은 SVG (벡터 재현이 불가능한 래스터 아트)
+"""
+import base64
 import pathlib
+import sys
+from PIL import Image
 
 OUT = pathlib.Path(__file__).resolve().parent.parent / 'icons'
 OUT.mkdir(parents=True, exist_ok=True)
 
-S = 1024  # supersample base
-TOP = (124, 58, 237)     # violet 7c3aed
-BOT = (244, 114, 182)    # rose f472b6
+MASTER = OUT / 'icon-1024.png'
 
 
-def gradient(size):
-    img = Image.new('RGB', (size, size))
-    d = ImageDraw.Draw(img)
-    for y in range(size):
-        t = y / (size - 1)
-        c = tuple(int(TOP[i] + (BOT[i] - TOP[i]) * t) for i in range(3))
-        d.line([(0, y), (size, y)], fill=c)
-    return img
+def hexcolor(rgb):
+    return '#%02X%02X%02X' % tuple(int(round(v)) for v in rgb)
 
 
-def rounded_mask(size, radius):
-    m = Image.new('L', (size, size), 0)
-    ImageDraw.Draw(m).rounded_rectangle([0, 0, size - 1, size - 1], radius=radius, fill=255)
-    return m
+def load_master():
+    src_arg = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    if src_arg:
+        src = Image.open(src_arg).convert('RGB')
+        if src.size != (1024, 1024):
+            raise SystemExit(f'원본은 1024×1024여야 해요: {src.size}')
+        src.save(MASTER, optimize=True)
+    if not MASTER.exists():
+        raise SystemExit('icons/icon-1024.png 마스터가 없어요 — 원본 경로를 넘겨 주세요')
+    return Image.open(MASTER).convert('RGB')
 
 
-base = gradient(S)
-mask = rounded_mask(S, int(S * 0.235))
-art = Image.new('RGBA', (S, S), (0, 0, 0, 0))
-art.paste(base, (0, 0), mask)
-d = ImageDraw.Draw(art)
+def border_color(master, band=8):
+    """원본 가장자리 실측 배경색(라벤더 그레이) — maskable 패딩 색."""
+    px = master.load()
+    w, h = master.size
+    rs = gs = bs = n = 0
+    for x in range(0, w, 4):
+        for y in list(range(band)) + list(range(h - band, h)):
+            r, g, b = px[x, y]
+            rs += r; gs += g; bs += b; n += 1
+    for y in range(0, h, 4):
+        for x in list(range(band)) + list(range(w - band, w)):
+            r, g, b = px[x, y]
+            rs += r; gs += g; bs += b; n += 1
+    return (rs / n, gs / n, bs / n)
 
-W = (255, 255, 255, 255)
-# 헤드폰 밴드 — 두꺼운 호
-band_w = int(S * 0.075)
-pad = int(S * 0.20)
-d.arc([pad, pad, S - pad, S - pad], start=196, end=344, fill=W, width=band_w)
-# 이어컵
-cup_w, cup_h = int(S * 0.115), int(S * 0.235)
-left_x = int(S * 0.155)
-right_x = int(S * 0.845) - cup_w
-top_y = int(S * 0.475)
-for x in (left_x, right_x):
-    d.rounded_rectangle([x, top_y, x + cup_w, top_y + cup_h], radius=int(cup_w * 0.5), fill=W)
-# 재생 삼각형 (호 안쪽)
-cx, cy = S / 2, S * 0.505
-tri = int(S * 0.115)
-d.polygon([(cx - tri * 0.55, cy - tri), (cx - tri * 0.55, cy + tri), (cx + tri * 0.95, cy)], fill=(255, 255, 255, 255))
 
-for size in (192, 512, 1024, 180):
-    img = art.resize((size, size), Image.LANCZOS)
-    img.save(OUT / f'icon-{size}.png')
-art.resize((180, 180), Image.LANCZOS).save(OUT / 'apple-touch-icon.png')
-art.resize((32, 32), Image.LANCZOS).save(OUT / 'favicon-32.png')
-art.resize((256, 256), Image.LANCZOS).save(OUT / 'icon-256.png')
+master = load_master()
+bg = border_color(master)
+bg_hex = hexcolor(bg)
 
-svg = f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <defs>
-    <linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#7c3aed"/><stop offset="1" stop-color="#f472b6"/>
-    </linearGradient>
-  </defs>
-  <rect width="512" height="512" rx="120" fill="url(#g)"/>
-  <path d="M126 300a130 130 0 0 1 260 0" fill="none" stroke="#fff" stroke-width="38" stroke-linecap="round"/>
-  <rect x="80" y="258" width="59" height="120" rx="29" fill="#fff"/>
-  <rect x="373" y="258" width="59" height="120" rx="29" fill="#fff"/>
-  <path d="M228 232v96l76-48z" fill="#fff"/>
+# ── 기본 아이콘 크기 (풀블리드 RGB · LANCZOS) ─────────────────────────────
+for size in (180, 192, 256, 512):
+    master.resize((size, size), Image.LANCZOS).save(OUT / f'icon-{size}.png', optimize=True)
+
+# iOS 홈 화면 아이콘 — 투명 알파 없이 풀블리드 RGB
+master.resize((180, 180), Image.LANCZOS).save(OUT / 'apple-touch-icon.png', optimize=True)
+
+# 브라우저 탭 파비콘
+master.resize((32, 32), Image.LANCZOS).save(OUT / 'favicon-32.png', optimize=True)
+
+# ── maskable 512 ────────────────────────────────────────────────────────
+# 원본 심볼의 최대 반경은 1024 기준 390px(중심에서) — 512로 줄이면 195px.
+# Android 원형 마스크의 보이는 영역(72/108) 안에 들어오게 86%로 줄여 중앙 배치.
+M = 512
+scale = 0.86
+inner = int(round(M * scale))
+art = master.resize((inner, inner), Image.LANCZOS)
+maskable = Image.new('RGB', (M, M), tuple(int(round(v)) for v in bg))
+off = (M - inner) // 2
+maskable.paste(art, (off, off))
+maskable.save(OUT / 'icon-maskable-512.png', optimize=True)
+
+# ── icon.svg — 512 PNG를 data URI로 품는다 ──────────────────────────────
+b64 = base64.b64encode((OUT / 'icon-512.png').read_bytes()).decode('ascii')
+svg = f'''<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 512 512" width="512" height="512">
+  <title>TRACK DECK</title>
+  <image width="512" height="512" href="data:image/png;base64,{b64}"/>
 </svg>
 '''
 (OUT / 'icon.svg').write_text(svg, encoding='utf-8')
-print('done', sorted(p.name for p in OUT.iterdir()))
+
+print('done', bg_hex)
+for p in sorted(OUT.iterdir()):
+    im = Image.open(p) if p.suffix == '.png' else None
+    print(f'  {p.name:24s} {p.stat().st_size:8d}B' + (f'  {im.size[0]}x{im.size[1]} {im.mode}' if im else ''))

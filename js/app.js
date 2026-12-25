@@ -24,7 +24,7 @@ const {
   safeUrl, safeImgUrl,
 } = U;
 
-const APP_VERSION = '2.3.0';
+const APP_VERSION = '2.3.1';
 const SAMPLE_KEY = 'dramabox.v1.sample';   // 이전 이름(DRAMA BOX) 때의 키 그대로 — 샘플 모드 기록도 유지
 const SPEEDS = [0.75, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0];
 const TABS = ['library', 'bookmarks', 'queue', 'settings'];
@@ -265,7 +265,7 @@ function renderTopbar() {
 
   el.innerHTML = `
     <div class="topbar-row">
-      <span class="brand"><span class="brand-mark">${icon('wave')}</span>TRACK DECK</span>
+      <span class="brand"><img class="brand-mark" src="icons/icon-192.png?v=2.3.1" alt="" width="24" height="24" decoding="async" />TRACK DECK</span>
       <div class="topbar-actions">${actions}</div>
     </div>
     <h1 class="big-title">${TITLES[view]}</h1>
@@ -720,7 +720,7 @@ function findResume(work) {
 
 function onboardHTML() {
   return `<section class="onboard">
-    <div class="onboard-art">${icon('wave')}</div>
+    <img class="onboard-art" src="icons/icon-192.png?v=2.3.1" alt="" width="96" height="96" decoding="async" />
     <h2>TRACK DECK · 오디오 드라마 보관함</h2>
     <p>구글 드라이브에 모아 둔 오디오 드라마를 이어 듣고, 좋아하는 대사를 구간으로 저장해 반복해요.</p>
     <div class="onboard-acts">
