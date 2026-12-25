@@ -1,10 +1,11 @@
 /**
- * DRAMA BOX v2 — 재생 자동 캐시 (playCache, IndexedDB).
+ * TRACK DECK v2 — 재생 자동 캐시 (playCache, IndexedDB).
  * 한 번 들은 트랙은 여기에 저장해 두고, 다음부터는 드라이브를 다시 타지 않고 바로 재생한다.
  * 저장 공간(QuotaExceededError)이 모자랄 때만 가장 오래된 항목부터 비운다.
  * 재생 기록·북마크처럼 localStorage를 쓰지 않아 용량이 큰 음원을 담아도 된다.
  */
 
+// IndexedDB 이름은 이전 이름(DRAMA BOX) 때 그대로 유지 — 이미 받아 둔 재생 캐시를 버리지 않는다
 const DB_NAME = 'drama-box';
 const DB_VER = 1;
 const STORE = 'playCache';

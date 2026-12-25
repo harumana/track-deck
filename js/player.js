@@ -1,5 +1,5 @@
 /**
- * DRAMA BOX v2 — 재생 엔진.
+ * TRACK DECK v2 — 재생 엔진.
  * 하나의 <audio>로 트랙 대기열, 반복, 배속, A-B 무한 반복, 수면 타이머, 위치 저장, 잠금화면 MediaSession을 맡는다.
  * 실제 URL/블롭은 주입받은 resolver가 만든다:
  *   - resolver.resolve(source, track) : 재생 캐시(IndexedDB)를 먼저 보고, 없으면 스트리밍 주소 (async)
@@ -499,9 +499,9 @@ export class Player extends EventTarget {
       if (Array.isArray(artwork)) art = artwork.filter((a) => a && a.src);
       else if (artwork) art = [{ src: artwork, sizes: '512x512' }];
       navigator.mediaSession.metadata = new MediaMetadata({
-        title: title || 'DRAMA BOX',
+        title: title || 'TRACK DECK',
         artist: artist || '',
-        album: 'DRAMA BOX',
+        album: 'TRACK DECK',
         artwork: art,
       });
     } catch {}

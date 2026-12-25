@@ -1,10 +1,14 @@
 /**
- * DRAMA BOX — 로컬 저장소.
+ * TRACK DECK(트랙덱) — 로컬 저장소. (구 DRAMA BOX)
  * 모든 기록(북마크·구간·재생 위치·설정·드라이브 연결)은 이 기기의 localStorage에만 남는다.
  * 서버로 나가는 것은 없다.
  */
 
+// 저장소 키는 이전 이름(DRAMA BOX) 때 쓰던 'dramabox.v1'을 그대로 유지한다 —
+// 기존 북마크·재생 기록·드라이브 연결이 새 주소에서도 100% 그대로 남도록.
 export const KEY = 'dramabox.v1';
+const LEGACY_APP = 'DRAMA BOX';
+const APP_NAME = 'TRACK DECK';
 
 export const DEFAULTS = () => ({
   version: 2,
@@ -351,18 +355,19 @@ export class Store {
     // 비밀값(토큰·API 키)은 백업 파일에 담지 않는다 — 다시 연결하면 된다
     copy.sources = copy.sources.map(({ token, apiKey, expiresAt, ...rest }) => rest);
     copy.exportedAt = new Date().toISOString();
-    copy.app = 'DRAMA BOX';
+    copy.app = APP_NAME;
     return copy;
   }
 
   /** 백업 JSON을 검사해 안전한 값만 \{ settings, sources, works, positions, recent, segments, dropped \}로 만든다 */
   _cleanBackup(obj) {
     if (!isPlainObject(obj)) throw new Error('백업 파일을 읽을 수 없어요.');
-    if (obj.app != null && String(obj.app) !== 'DRAMA BOX') {
-      throw new Error('DRAMA BOX 백업 파일이 아니에요.');
+    // 이전 이름(DRAMA BOX)으로 만든 백업 파일도 그대로 받아들인다.
+    if (obj.app != null && String(obj.app) !== APP_NAME && String(obj.app) !== LEGACY_APP) {
+      throw new Error('TRACK DECK 백업 파일이 아니에요.');
     }
     const known = ['settings', 'sources', 'works', 'positions', 'recent', 'segments'];
-    if (!known.some((k) => k in obj)) throw new Error('DRAMA BOX 백업 파일이 아니에요.');
+    if (!known.some((k) => k in obj)) throw new Error('TRACK DECK 백업 파일이 아니에요.');
 
     // 기본 스키마/타입 검사 — 형식이 어긋난 파일은 일부만 반영하지 않고 거부한다
     const wrong = [

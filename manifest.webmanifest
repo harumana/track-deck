@@ -1,7 +1,7 @@
 {
-  "name": "DRAMA BOX",
-  "short_name": "DRAMA BOX",
-  "description": "오디오 드라마 보관함 — 드라이브의 작품을 이어 듣고, 좋아하는 대사를 구간으로 저장하고, A-B로 반복해요.",
+  "name": "TRACK DECK",
+  "short_name": "TRACK DECK",
+  "description": "TRACK DECK(트랙덱) — 오디오 드라마 보관함 — 드라이브의 작품을 이어 듣고, 좋아하는 대사를 구간으로 저장하고, A-B로 반복해요.",
   "lang": "ko",
   "dir": "ltr",
   "start_url": "./",

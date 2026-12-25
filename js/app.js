@@ -1,5 +1,5 @@
 /**
- * DRAMA BOX v2.0 — 앱 화면.
+ * TRACK DECK v2.2 — 앱 화면. (구 DRAMA BOX)
  * 보관함(커버플로우·표지벽) · 북마크 · 재생목록 · 설정 네 탭
  * + 바텀시트 플레이어 · 작품 상세 페이지 시트 · cmdk 스타일 빠른 검색 · Sonner 스타일 토스트.
  */
@@ -22,8 +22,8 @@ const {
   safeUrl, safeImgUrl,
 } = U;
 
-const APP_VERSION = '2.1.0';
-const SAMPLE_KEY = 'dramabox.v1.sample';
+const APP_VERSION = '2.2.0';
+const SAMPLE_KEY = 'dramabox.v1.sample';   // 이전 이름(DRAMA BOX) 때의 키 그대로 — 샘플 모드 기록도 유지
 const SPEEDS = [0.75, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0];
 const TABS = ['library', 'bookmarks', 'queue', 'settings'];
 const TITLES = { library: '보관함', bookmarks: '북마크', queue: '재생목록', settings: '설정' };
@@ -247,7 +247,7 @@ function renderTopbar() {
     if (sampleMode) sub = `샘플 작품 ${nWorks}개 · 미리보기`;
     else if (scanning.size && !nWorks) sub = '드라이브에서 작품을 읽는 중…';
     else if (realStore.sources.length) sub = `작품 ${nWorks} · 드라이브 ${realStore.sources.length}${scanning.size ? ' · 읽는 중…' : ''}`;
-    else sub = '오디오 드라마 보관함';
+    else sub = '트랙덱 — 오디오 드라마 보관함';
   } else if (view === 'bookmarks') {
     const segs = store.segments();
     const w = new Set(segs.map((g) => g.workId)).size;
@@ -258,12 +258,12 @@ function renderTopbar() {
     else if (player && player.queue.length) sub = `대기열 ${player.queue.length}개 · 재생 전`;
     else sub = '대기열이 비어 있어요';
   } else {
-    sub = `DRAMA BOX ${APP_VERSION}`;
+    sub = `TRACK DECK ${APP_VERSION}`;
   }
 
   el.innerHTML = `
     <div class="topbar-row">
-      <span class="brand"><span class="brand-mark">${icon('wave')}</span>DRAMA BOX</span>
+      <span class="brand"><span class="brand-mark">${icon('wave')}</span>TRACK DECK</span>
       <div class="topbar-actions">${actions}</div>
     </div>
     <h1 class="big-title">${TITLES[view]}</h1>
@@ -376,7 +376,7 @@ function coverHTML(work, extra = '') {
   const name = work?.name || '';
   // 실패를 기억해 둔 커버도 .cover-broken으로 남겨 재시도 가능한 상태임을 표시한다
   const broken = work?.coverId && coverFailed.has(coverKey(work)) ? ' cover-broken' : '';
-  return `<span class="cover ${extra}${broken}" style="--c1:${c1};--c2:${c2}"><span class="initial">${esc(initialOf(name))}</span><span class="cover-name"><small>DRAMA BOX</small><b>${esc(name)}</b></span>${coverImgHTML(work)}</span>`;
+  return `<span class="cover ${extra}${broken}" style="--c1:${c1};--c2:${c2}"><span class="initial">${esc(initialOf(name))}</span><span class="cover-name"><small>TRACK DECK</small><b>${esc(name)}</b></span>${coverImgHTML(work)}</span>`;
 }
 
 function wireImgFallbacks(root) {
@@ -536,7 +536,7 @@ function findResume(work) {
 function onboardHTML() {
   return `<section class="onboard">
     <div class="onboard-art">${icon('wave')}</div>
-    <h2>오디오 드라마 보관함</h2>
+    <h2>TRACK DECK · 오디오 드라마 보관함</h2>
     <p>구글 드라이브에 모아 둔 오디오 드라마를 이어 듣고, 좋아하는 대사를 구간으로 저장해 반복해요.</p>
     <div class="onboard-acts">
       <button class="btn primary" type="button" data-act="connect-jjoo">${icon('drive')}01. 드씨 연결</button>
@@ -773,7 +773,7 @@ function openWorkScreen(id) {
   renderWorkPage();
   page.hidden = false;
   requestAnimationFrame(() => requestAnimationFrame(() => page.classList.add('open')));
-  try { history.pushState({ dramabox: 'work', id }, ''); } catch {}
+  try { history.pushState({ trackdeck: 'work', id }, ''); } catch {}
   if (!work.scannedAt) ensureWorkTracks(work).then(() => { if (workOpen === id) renderWorkPage(true); }).catch(handleDriveError);
 }
 
@@ -784,7 +784,7 @@ function closeWorkScreen(fromHistory = false, { instant = false } = {}) {
   page.classList.remove('open');
   const clear = () => { if (!workOpen) { page.hidden = true; page.innerHTML = ''; } };
   if (instant) clear(); else setTimeout(clear, 520);
-  if (!fromHistory && history.state?.dramabox === 'work') {
+  if (!fromHistory && history.state?.trackdeck === 'work') {
     closingUI = true;
     try { history.back(); } catch {}
   }
@@ -1016,7 +1016,7 @@ function openPlayer() {
   $('#playerSheet').style.transform = '';
   updatePlayerUI();
   requestAnimationFrame(() => requestAnimationFrame(() => el.classList.add('open')));
-  try { history.pushState({ dramabox: 'player' }, ''); } catch {}
+  try { history.pushState({ trackdeck: 'player' }, ''); } catch {}
   updateMini();
 }
 
@@ -1027,7 +1027,7 @@ function closePlayer(fromHistory = false) {
   $('#playerSheet').classList.remove('full');
   setTimeout(() => { if (!playerIsOpen()) el.hidden = true; }, 560);
   updateMini();
-  if (!fromHistory && history.state?.dramabox === 'player') {
+  if (!fromHistory && history.state?.trackdeck === 'player') {
     closingUI = true;
     try { history.back(); } catch {}
   }
@@ -1749,7 +1749,7 @@ function renderSettings() {
         </div>
       </div>
     </div>
-    <p class="app-about">DRAMA BOX ${APP_VERSION} · 기록은 서버로 보내지 않아요.<br>구글 드라이브는 읽기 전용으로만 접근해요.</p>`;
+    <p class="app-about">TRACK DECK(트랙덱) ${APP_VERSION} · 기록은 서버로 보내지 않아요.<br>구글 드라이브는 읽기 전용으로만 접근해요.</p>`;
 
   Cache.cacheStats().then((st) => {
     const n = $('#cacheStat');
@@ -1892,7 +1892,7 @@ function closeSearch(fromHistory = false) {
   const el = $('#cmdk');
   el.classList.remove('open');
   setTimeout(() => { if (!cmdOpen) el.hidden = true; }, 240);
-  if (!fromHistory && history.state?.dramabox === 'search') {
+  if (!fromHistory && history.state?.trackdeck === 'search') {
     closingUI = true;
     try { history.back(); } catch {}
   }
@@ -2199,7 +2199,7 @@ async function copyAppLink() {
 function exportBackup() {
   const data = realStore.exportObject();
   const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-  download(`dramabox-backup-${stamp}.json`, JSON.stringify(data, null, 2));
+  download(`trackdeck-backup-${stamp}.json`, JSON.stringify(data, null, 2));
   toast('백업 파일을 내려받았어요');
 }
 
@@ -2524,6 +2524,7 @@ function handleQuery() {
    ========================================================= */
 boot();
 
+// 디버그·QA용 전역 핸들 — 기존 QA 스크립트(window.DRAMA)와의 호환을 위해 이름을 유지한다
 window.DRAMA = {
   version: APP_VERSION,
   store: realStore,

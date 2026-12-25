@@ -1,9 +1,13 @@
-/* DRAMA BOX service worker
+/* TRACK DECK service worker
    - 앱 껍데기는 오프라인 캐시
    - /_drive/<source>/<file> 는 구글 드라이브로 토큰을 붙여 Range 그대로 중계 (시크 가능)
+   - 이전 이름(DRAMA BOX)의 캐시와 지난 버전 캐시는 활성화 때 정리한다.
+     (같은 오리진의 다른 앱 캐시는 건드리지 않는다)
 */
-const VERSION = '2.1.0';
-const CACHE = `drama-box-v${VERSION}`;
+const VERSION = '2.2.0';
+const CACHE_PREFIX = 'track-deck-';
+const LEGACY_PREFIXES = ['drama-box-'];
+const CACHE = `${CACHE_PREFIX}v${VERSION}`;
 const SHELL = [
   './',
   './index.html',
@@ -33,17 +37,19 @@ self.addEventListener('install', (event) => {
   );
 });
 
+const ours = (k) => k === CACHE || k.startsWith(CACHE_PREFIX) || LEGACY_PREFIXES.some((p) => k.startsWith(p));
+
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE && ours(k)).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
 
 self.addEventListener('message', (event) => {
   const data = event.data || {};
-  if (data.type === 'drama-token' && data.sourceId) {
+  if (data.type === 'trackdeck-token' && data.sourceId) {
     if (data.token) tokens.set(data.sourceId, data.token);
     else tokens.delete(data.sourceId);
   }
@@ -60,7 +66,7 @@ async function askToken(sourceId, force = false) {
       const timer = setTimeout(() => resolve(''), 2500);
       channel.port1.onmessage = (e) => { clearTimeout(timer); resolve((e.data && e.data.token) || ''); };
       try {
-        client.postMessage({ type: 'drama-token-request', sourceId, force }, [channel.port2]);
+        client.postMessage({ type: 'trackdeck-token-request', sourceId, force }, [channel.port2]);
       } catch {
         clearTimeout(timer);
         resolve('');

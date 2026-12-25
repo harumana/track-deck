@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DRAMA BOX v2.1 QA — Playwright 검증.
+"""TRACK DECK v2.2 QA — Playwright 검증. (구 DRAMA BOX v2.1)
 
   1) 커버플로우: 표지(.flow-card) 위에서 직접 드래그/터치 스와이프 → 좌·우 카드 회전,
      스와이프 직후 작품 화면이 잘못 열리지 않음, 짧은 탭(이동 < 10px)은 정상 동작, 세로 끌기는 스와이프 아님.
@@ -12,7 +12,7 @@
   5) 공개 폴더(API 키) 커버 회귀
   6) 콘솔/페이지 에러 0(기대한 리소스 4xx 제외), 가로 오버플로 0
 
-  python3 tools/qa_v21.py     # 기본 저장: ../../downloads/drama_box_v21
+  python3 tools/qa_v21.py     # 기본 저장: ../../downloads/track_deck_v21
   DRAMA_QA_OUT=/path python3 tools/qa_v21.py
 """
 import base64
@@ -30,7 +30,7 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-OUT = pathlib.Path(os.environ.get("DRAMA_QA_OUT", str(ROOT.parent.parent / "downloads" / "drama_box_v21")))
+OUT = pathlib.Path(os.environ.get("DRAMA_QA_OUT", str(ROOT.parent.parent / "downloads" / "track_deck_v21")))
 CHROMELIBS = os.environ.get("DRAMA_QA_CHROMELIBS", "/workspace/.local/chromelibs/usr/lib/x86_64-linux-gnu")
 if pathlib.Path(CHROMELIBS).is_dir():
     os.environ["LD_LIBRARY_PATH"] = CHROMELIBS + ":" + os.environ.get("LD_LIBRARY_PATH", "")

@@ -1,5 +1,5 @@
 /**
- * DRAMA BOX — Google Drive 연결.
+ * TRACK DECK(트랙덱) — Google Drive 연결. (구 DRAMA BOX)
  *
  * - 여러 구글 계정을 동시에 연결한다 (계정마다 토큰·이메일을 따로 보관)
  * - 로그인 없이 '공개 폴더 + API 키' 모드도 지원한다
@@ -94,7 +94,7 @@ export class DriveHub {
     if (!('serviceWorker' in navigator)) return;
     navigator.serviceWorker.addEventListener('message', async (event) => {
       const data = event.data || {};
-      if (data.type !== 'drama-token-request') return;
+      if (data.type !== 'trackdeck-token-request') return;
       const port = event.ports && event.ports[0];
       let token = '';
       try {
@@ -135,7 +135,7 @@ export class DriveHub {
       } catch {}
       return;
     }
-    try { worker.postMessage({ type: 'drama-token', sourceId: source.id, token: source.token || '' }); } catch {}
+    try { worker.postMessage({ type: 'trackdeck-token', sourceId: source.id, token: source.token || '' }); } catch {}
   }
 
   /* ---------- Google Identity ---------- */

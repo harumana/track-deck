@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DRAMA BOX 앱 아이콘 생성 — 그라데이션 헤드폰 + 재생 삼각형."""
+"""TRACK DECK(구 DRAMA BOX) 앱 아이콘 생성 — 그라데이션 헤드폰 + 재생 삼각형."""
 from PIL import Image, ImageDraw
 import pathlib
 

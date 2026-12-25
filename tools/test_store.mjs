@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DRAMA BOX 저장소 검사 — 백업 export/import 의 비밀값 제외·스키마 검증·프로토타입 오염 차단.
+ * TRACK DECK(구 DRAMA BOX) 저장소 검사 — 백업 export/import 의 비밀값 제외·스키마 검증·프로토타입 오염 차단.
  *
  *   node tools/test_store.mjs
  *
@@ -43,7 +43,9 @@ test('export 는 token·apiKey·expiresAt 을 담지 않는다', () => {
   const store = freshStore();
   store.addSource({ kind: 'public', label: '공개', folderId: '1AbCdEfGhIjKlMnOpQrStUvWxYz', apiKey: 'AIzaSECRET' });
   store.addSource({ kind: 'oauth', label: '내 드라이브', folderId: '1ZzYyXxWwVvUuTtSsRrQqPpOoNn', token: 'ya29.SECRET', expiresAt: 123 });
-  const dump = JSON.stringify(store.exportObject());
+  const exported = store.exportObject();
+  assert.equal(exported.app, 'TRACK DECK');
+  const dump = JSON.stringify(exported);
   assert.ok(!dump.includes('AIzaSECRET'), 'apiKey 가 백업에 들어 있다');
   assert.ok(!dump.includes('ya29.SECRET'), 'token 이 백업에 들어 있다');
   assert.ok(!dump.includes('expiresAt'), 'expiresAt 이 백업에 들어 있다');
@@ -85,15 +87,24 @@ test('합치기는 기존 기록을 지우지 않는다', () => {
   assert.deepEqual(ids, ['seg_keep', 'seg_new']);
 });
 
+test('새 이름과 이전 이름(DRAMA BOX) 백업을 모두 받아들인다', () => {
+  const store = freshStore();
+  const legacy = store.importObject({ app: 'DRAMA BOX', segments: [{ id: 'seg_old', workId: 'w1', trackId: 't1', a: 1 }] }, { merge: true });
+  assert.equal(legacy.segments, 1);
+  const fresh = store.importObject({ app: 'TRACK DECK', segments: [{ id: 'seg_new', workId: 'w2', trackId: 't2', a: 2 }] }, { merge: true });
+  assert.equal(fresh.segments, 1);
+  assert.deepEqual(store.segments().map((g) => g.id).sort(), ['seg_new', 'seg_old']);
+});
+
 /* ---------- 3. 손상된 백업 거부 ---------- */
 test('다른 앱 파일을 거부한다', () => {
   const store = freshStore();
-  assert.throws(() => store.importObject({ app: 'NIJI VOICE', files: [] }), /DRAMA BOX 백업 파일이 아니에요/);
+  assert.throws(() => store.importObject({ app: 'NIJI VOICE', files: [] }), /TRACK DECK 백업 파일이 아니에요/);
 });
 
 test('백업이 아닌 객체를 거부한다', () => {
   const store = freshStore();
-  assert.throws(() => store.importObject({ hello: 'world' }), /DRAMA BOX 백업 파일이 아니에요/);
+  assert.throws(() => store.importObject({ hello: 'world' }), /TRACK DECK 백업 파일이 아니에요/);
   assert.throws(() => store.importObject(null), /읽을 수 없어요/);
   assert.throws(() => store.importObject('nope'), /읽을 수 없어요/);
 });

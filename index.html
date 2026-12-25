@@ -6,21 +6,21 @@
 <!-- 보안 정책: 스크립트는 이 사이트와 구글 로그인만, 그림은 드라이브·썸네일·직접 만든 이미지만 허용한다 -->
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://accounts.google.com; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://accounts.google.com; img-src 'self' data: blob: https://www.googleapis.com https://*.googleusercontent.com; media-src 'self' blob: https://www.googleapis.com; font-src 'self' data: https://cdn.jsdelivr.net; connect-src 'self' https://www.googleapis.com https://accounts.google.com https://cdn.jsdelivr.net; frame-src https://accounts.google.com; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'" />
 <meta name="theme-color" content="#f5f5f7" id="themeColor" />
-<script src="js/theme-boot.js?v=2.1.0"></script>
-<title>DRAMA BOX</title>
-<meta name="description" content="DRAMA BOX — 구글 드라이브의 오디오 드라마를 이어 듣고, 좋아하는 대사를 구간으로 저장하고, A-B로 반복하는 나만의 보관함." />
+<script src="js/theme-boot.js?v=2.2.0"></script>
+<title>TRACK DECK</title>
+<meta name="description" content="TRACK DECK — 구글 드라이브의 오디오 드라마를 이어 듣고, 좋아하는 대사를 구간으로 저장하고, A-B로 반복하는 나만의 보관함." />
 <link rel="manifest" href="manifest.webmanifest" />
 <link rel="icon" href="icons/icon.svg" type="image/svg+xml" />
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="mobile-web-app-capable" content="yes" />
-<meta name="apple-mobile-web-app-title" content="DRAMA BOX" />
+<meta name="apple-mobile-web-app-title" content="TRACK DECK" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 <meta name="format-detection" content="telephone=no" />
 <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin />
 <link rel="preconnect" href="https://accounts.google.com" crossorigin />
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css" />
-<link rel="stylesheet" href="css/app.css?v=2.1.0" />
+<link rel="stylesheet" href="css/app.css?v=2.2.0" />
 </head>
 <body>
 
@@ -200,7 +200,7 @@
       <kbd class="cmdk-esc">esc</kbd>
     </div>
     <div class="cmdk-list" id="cmdList" role="listbox" aria-label="검색 결과"></div>
-    <div class="cmdk-foot"><span><kbd>↑</kbd><kbd>↓</kbd> 이동</span><span><kbd>↵</kbd> 열기</span><span class="cmdk-foot-brand">DRAMA BOX</span></div>
+    <div class="cmdk-foot"><span><kbd>↑</kbd><kbd>↓</kbd> 이동</span><span><kbd>↵</kbd> 열기</span><span class="cmdk-foot-brand">TRACK DECK</span></div>
   </div>
 </div>
 
@@ -213,6 +213,6 @@
 
 <audio id="audio" preload="metadata"></audio>
 
-<script type="module" src="js/app.js?v=2.1.0"></script>
+<script type="module" src="js/app.js?v=2.2.0"></script>
 </body>
 </html>

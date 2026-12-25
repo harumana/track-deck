@@ -1,10 +1,21 @@
-# DRAMA BOX v2.1
+# TRACK DECK v2.2 (트랙덱)
 
 구글 드라이브에 모아 둔 **오디오 드라마**를 이어 듣고, 좋아하는 대사를 구간으로 저장하고, A↔B로 무한 반복하는 개인 보관함 PWA.
+구 **DRAMA BOX**가 이름과 주소를 바꿔 **TRACK DECK**(저장소 `harumana/track-deck`)으로 옮겨 왔어요.
 
-- 앱: <https://harumana.github.io/drama-box/>
+- 앱: <https://harumana.github.io/track-deck/>
 - 설치: 아이폰 사파리에서 열고 **공유 → 홈 화면에 추가** (전체 화면 앱으로 실행돼요)
-- `01. 드씨`를 바로 붙이는 링크: `https://harumana.github.io/drama-box/?add=1P8jq23zjB5MFowoIGvVTeuDaoeZ99Mif&name=01.%20%EB%93%9C%EC%94%A8`
+- `01. 드씨`를 바로 붙이는 링크: `https://harumana.github.io/track-deck/?add=1P8jq23zjB5MFowoIGvVTeuDaoeZ99Mif&name=01.%20%EB%93%9C%EC%94%A8`
+
+## v2.2에서 달라진 것 — TRACK DECK 리브랜딩
+
+- 이름·메타데이터를 **TRACK DECK**으로: `<title>`, 상단 로고, 빈 화면 안내, `manifest.webmanifest`(`name`·`short_name`), 설정의 앱 정보, 잠금화면 MediaSession 표지, README
+- 주소를 **`https://harumana.github.io/track-deck/`**로 옮겼어요 (저장소 `harumana/drama-box` → `harumana/track-deck`)
+- **기존 기록은 그대로 남아요**: `localStorage` 키(`dramabox.v1`·`dramabox.v1.sample`)와 IndexedDB 이름(`drama-box`)은 이전 이름 때의 값을 그대로 씁니다 — 북마크·구간·재생 위치·드라이브 연결·오프라인 재생 캐시가 새 주소에서도 100% 유지돼요
+- **이전 백업도 불러올 수 있어요**: 새 백업 파일은 `"app": "TRACK DECK"`으로 내보내고, `"app": "DRAMA BOX"` 백업도 그대로 받아들여요 (파일 이름은 `trackdeck-backup-YYYYMMDD.json`)
+- **Google OAuth는 그대로**: `harumana.github.io` 오리진이 같아서 승인된 JavaScript 원본을 바꿀 필요가 없어요
+- `sw.js` `2.2.0` — 캐시 이름 `track-deck-v2.2.0`, 활성화할 때 이전 `drama-box-*`·지난 `track-deck-*` 캐시를 정리해요 (같은 오리진의 다른 앱 캐시는 건드리지 않음)
+- 정적 자산 쿼리 `?v=2.2.0`으로 올려 이전 캐시를 자동으로 갈아치워요
 
 ## v2.1에서 고친 것
 
@@ -104,14 +115,14 @@ tools/check_drive_params.py  supportsAllDrives 파라미터 검사
 ```bash
 python3 tools/jscheck.py
 python3 tools/check_drive_params.py
-python3 tools/qa_v2.py          # 캡처: ../../downloads/drama_box_v2, 결과: qa_report.json
+python3 tools/qa_v2.py          # 캡처: ../../downloads/track_deck_v2, 결과: qa_report.json
 ```
 
 ## 직접 호스팅하기
 
 ```bash
-git clone https://github.com/harumana/drama-box.git
-cd drama-box
+git clone https://github.com/harumana/track-deck.git
+cd track-deck
 python3 -m http.server 8765
 # http://localhost:8765
 ```

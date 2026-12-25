@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""DRAMA BOX v2.0 QA — Playwright로 모바일(390×844, 라이트/다크)·데스크톱(1440×900)을 검증한다.
+"""TRACK DECK v2.2 QA — Playwright로 모바일(390×844, 라이트/다크)·데스크톱(1440×900)을 검증한다.
 
-  python3 tools/qa_v2.py                # 기본: ../../downloads/drama_box_v2 에 캡처 저장
+  python3 tools/qa_v2.py                # 기본: ../../downloads/track_deck_v2 에 캡처 저장
   DRAMA_QA_OUT=/path python3 tools/qa_v2.py
 
 검사 항목
@@ -14,7 +14,7 @@
   - 컬러 이모지 0 (모든 아이콘 단색 선 SVG), 하단 탭 4개
   - 인터랙션: cmdk 검색, A-B 반복, 구간 저장 원탭, 시트 드래그, 테마 전환, 커버플로우 스와이프
 
-환경: 이 저장소의 상위가 작업 공간(`downloads/drama_box_v2`)이고,
+환경: 이 저장소의 상위가 작업 공간(`downloads/track_deck_v2`)이고,
 Playwright 크로미움은 LD_LIBRARY_PATH(AQA_CHROMELIBS)를 따로 요구할 수 있다.
 """
 import json
@@ -29,7 +29,7 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-OUT = pathlib.Path(os.environ.get("DRAMA_QA_OUT", str(ROOT.parent.parent / "downloads" / "drama_box_v2")))
+OUT = pathlib.Path(os.environ.get("DRAMA_QA_OUT", str(ROOT.parent.parent / "downloads" / "track_deck_v2")))
 CHROMELIBS = os.environ.get("DRAMA_QA_CHROMELIBS", "/workspace/.local/chromelibs/usr/lib/x86_64-linux-gnu")
 if pathlib.Path(CHROMELIBS).is_dir():
     os.environ["LD_LIBRARY_PATH"] = CHROMELIBS + ":" + os.environ.get("LD_LIBRARY_PATH", "")
@@ -203,6 +203,9 @@ def main():
         pg.goto(base + "/", wait_until="networkidle")
         pg.wait_for_timeout(500)
         check("onboard_shown_when_empty", pg.locator(".onboard").count() == 1)
+        brand = pg.evaluate("({title: document.title, brand: document.querySelector('.brand')?.textContent?.trim() || '', onboard: document.querySelector('.onboard h2')?.textContent?.trim() || '', version: window.DRAMA.version})")
+        check("brand_track_deck", brand["title"] == "TRACK DECK" and brand["brand"] == "TRACK DECK" and "TRACK DECK" in brand["onboard"], brand)
+        check("app_version_2_2_0", brand["version"] == "2.2.0", brand["version"])
         report["shots"].append(shot(pg, "_debug_onboard.png"))
         # 온보딩: '01. 드씨 연결' → 연결 시트에 이름이 미리 채워진다 · 닫기
         pg.locator('[data-act="connect-jjoo"]').click()
@@ -443,7 +446,7 @@ def main():
             pg.locator('[data-act="export"]').click()
         dl = dl_info.value
         dl_text = pathlib.Path(dl.path()).read_text(encoding="utf-8")
-        check("export_file_excludes_secrets", ("AIzaQAExportSecret" not in dl_text) and ("ya29.QAExportSecret" not in dl_text) and ('"apiKey"' not in dl_text) and ('"token"' not in dl_text) and (dl.suggested_filename.startswith("dramabox-backup-")), dl.suggested_filename)
+        check("export_file_excludes_secrets", ("AIzaQAExportSecret" not in dl_text) and ("ya29.QAExportSecret" not in dl_text) and ('"apiKey"' not in dl_text) and ('"token"' not in dl_text) and (dl.suggested_filename.startswith("trackdeck-backup-")), dl.suggested_filename)
         pg.evaluate("() => { window.DRAMA.store.reset(); window.DRAMA.setView('library'); }")
         pg.wait_for_timeout(300)
 

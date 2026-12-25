@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""DRAMA BOX 공유 드라이브(supportsAllDrives) 파라미터 검사.
+"""TRACK DECK 공유 드라이브(supportsAllDrives) 파라미터 검사.
 
 구글 공유 드라이브 안의 항목은 모든 Drive API v3 요청에 supportsAllDrives=true 가 붙어야 하고,
 목록(files.list)에는 includeItemsFromAllDrives=true 도 함께 있어야 한다.

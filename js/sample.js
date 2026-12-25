@@ -1,7 +1,7 @@
 /**
- * DRAMA BOX v2 — 샘플 미리보기 데이터.
+ * TRACK DECK v2 — 샘플 미리보기 데이터.
  * 구글 드라이브를 연결하기 전에도 앱의 첫인상을 볼 수 있게 넣어 둔 가짜 작품 6개 · 구간 5개.
- * 실제 기록(localStorage 'dramabox.v1')과는 완전히 분리된 저장소('dramabox.v1.sample')에만 들어간다.
+ * 실제 기록(localStorage 'dramabox.v1', 이전 이름 때의 키 그대로)과는 완전히 분리된 저장소('dramabox.v1.sample')에만 들어간다.
  * 샘플 재생은 아주 작은 톤의 WAV 블롭을 즉석에서 만들어 쓴다 — 외부 파일을 받지 않는다.
  */
 
