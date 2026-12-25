@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TRACK DECK v2.4 QA — Playwright 검증: Google Drive 바로가기(shortcut) 폴더·파일 지원.
+"""TRACK DECK v2.5 QA — Playwright 검증: Google Drive 바로가기(shortcut) 폴더·파일 지원.
 
   A) 헬퍼 단위 검사 — 페이지에서 js/drive.js 를 import 해 확인
      · SHORTCUT_MIME · isShortcut · isFolder(폴더 바로가기 포함) · resolveFolderId(→ targetId)
@@ -16,7 +16,7 @@
      - 작품 R(일반 폴더 회귀): 일반 오디오·하위 폴더·cover.jpg thumbnailLink(=s600)
      - 목록 요청 URL: shortcutDetails(targetId,targetMimeType) · supportsAllDrives=true · includeItemsFromAllDrives=true
      - 오디오 바로가기 트랙 재생/내려받기 → 실제 targetId 로 요청
-     - 버전 2.4.1 · manifest ?v=2.4.1 · 서비스 워커 캐시 track-deck-v2.4.1
+     - 버전 2.5.0 · manifest ?v=2.4.1 · 서비스 워커 캐시 track-deck-v2.5.0
 
   C) `?add=UNIFIED&name=TRACK DECK - 드씨 통합` 링크 — 연결 시트 프리필 → 계정 연결 → 작품 스캔
 
@@ -433,8 +433,8 @@ def main():
         works = {w["id"]: w for w in state["works"]}
         idset = {w["id"] for w in state["works"]}
 
-        check("v24_version_2_4_0", state["version"] == "2.4.1", state["version"])
-        check("v24_manifest_v240", "manifest.webmanifest?v=2.4.1" in state["manifestHref"], state["manifestHref"])
+        check("v24_version_2_4_0", state["version"] == "2.5.0", state["version"])
+        check("v24_manifest_v240", "manifest.webmanifest?v=2.5.0" in state["manifestHref"], state["manifestHref"])
         check("v24_works_shortcut_and_real", idset == {WORK_A, WORK_B, WORK_R}, sorted(idset))
         check("v24_shortcut_work_name_from_shortcut", works.get(WORK_A, {}).get("name") == "유실" and works.get(WORK_B, {}).get("name") == "해후 · 바로가기", {k: v.get("name") for k, v in works.items()})
         check("v24_duplicate_shortcut_merged_into_one_work", len(state["works"]) == 3 and [w for w in state["works"] if w["id"] == WORK_A].__len__() == 1, [w["id"] for w in state["works"]])
@@ -592,7 +592,7 @@ def main():
         pg.wait_for_timeout(1200)
         sw = pg.evaluate("""async () => {
           const keys = await caches.keys();
-          const c = await caches.open('track-deck-v2.4.1');
+          const c = await caches.open('track-deck-v2.5.0');
           const reqs = (await c.keys()).map((r) => new URL(r.url).pathname);
           const reg = await navigator.serviceWorker.getRegistration();
           let driveSrc = '';
@@ -602,7 +602,7 @@ def main():
                    shortcutInSource: driveSrc.includes('application/vnd.google-apps.shortcut') };
         }""")
         report["sw"] = sw
-        check("v24_sw_cache_v240", "track-deck-v2.4.1" in sw["keys"] and sw["hasDrive"] and sw["ctl"], sw)
+        check("v24_sw_cache_v240", "track-deck-v2.5.0" in sw["keys"] and sw["hasDrive"] and sw["ctl"], sw)
         check("v24_sw_old_cache_cleaned", not any(k.startswith("track-deck-v2.3") for k in sw["keys"]), sw["keys"])
         check("v24_drive_js_has_shortcut_mime", sw["shortcutInSource"], sw["shortcutInSource"])
         ctx.close()

@@ -23,6 +23,7 @@ export const DEFAULTS = () => ({
   positions: {},
   recent: [],
   segments: [],
+  customCast: {},       // v2.5: 작품 id → 사용자가 직접 덧붙인 성우 이름 배열
 });
 
 const clone = (v) => JSON.parse(JSON.stringify(v));
@@ -134,6 +135,33 @@ function cleanRecent(raw) {
   return { workId, trackId, at: asNumber(raw.at, 0) };
 }
 
+function cleanCastNames(raw, max = 20) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const x of raw) {
+    const name = asString(x, 40).replace(/\s+/g, ' ').trim();
+    if (!name || BLOCKED_KEYS.has(name)) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(name);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+function cleanCustomCast(raw) {
+  const out = {};
+  if (!isPlainObject(raw)) return out;
+  for (const [key, value] of Object.entries(raw)) {
+    if (BLOCKED_KEYS.has(key) || !DRIVE_ID.test(String(key))) continue;
+    const names = cleanCastNames(value);
+    if (names.length) out[key] = names;
+  }
+  return out;
+}
+
 function cleanSegment(raw) {
   if (!isPlainObject(raw)) return null;
   const id = asString(raw.id, 80);
@@ -192,6 +220,7 @@ export class Store {
     if (!isPlainObject(out.positions)) out.positions = {};
     if (!Array.isArray(out.recent)) out.recent = [];
     if (!Array.isArray(out.segments)) out.segments = [];
+    out.customCast = cleanCustomCast(out.customCast);
     return out;
   }
 
@@ -349,6 +378,29 @@ export class Store {
     this.save();
   }
 
+  /* ---------- customCast (v2.5) ---------- */
+  customCast(workId) {
+    const names = this.data.customCast && this.data.customCast[workId];
+    return Array.isArray(names) ? names.slice() : [];
+  }
+  setCustomCast(workId, list) {
+    if (!isPlainObject(this.data.customCast)) this.data.customCast = {};
+    const names = cleanCastNames(list);
+    if (names.length) this.data.customCast[workId] = names;
+    else delete this.data.customCast[workId];
+    this.save();
+    return names;
+  }
+  addCustomCast(workId, name) {
+    const cur = this.customCast(workId);
+    cur.push(name);
+    return this.setCustomCast(workId, cur);
+  }
+  removeCustomCast(workId, name) {
+    const key = String(name || '').toLowerCase();
+    return this.setCustomCast(workId, this.customCast(workId).filter((x) => x.toLowerCase() !== key));
+  }
+
   /* ---------- backup ---------- */
   exportObject() {
     const copy = clone(this.data);
@@ -366,7 +418,7 @@ export class Store {
     if (obj.app != null && String(obj.app) !== APP_NAME && String(obj.app) !== LEGACY_APP) {
       throw new Error('TRACK DECK 백업 파일이 아니에요.');
     }
-    const known = ['settings', 'sources', 'works', 'positions', 'recent', 'segments'];
+    const known = ['settings', 'sources', 'works', 'positions', 'recent', 'segments', 'customCast'];
     if (!known.some((k) => k in obj)) throw new Error('TRACK DECK 백업 파일이 아니에요.');
 
     // 기본 스키마/타입 검사 — 형식이 어긋난 파일은 일부만 반영하지 않고 거부한다
@@ -405,11 +457,12 @@ export class Store {
       .map(cleanRecent).filter(Boolean)
       .sort((a, b) => (b.at || 0) - (a.at || 0)).slice(0, 30);
     const segments = (Array.isArray(obj.segments) ? obj.segments : []).map(cleanSegment).filter(Boolean);
+    const customCast = cleanCustomCast(obj.customCast);
 
     const sent = rawSources.length + (isPlainObject(obj.works) ? Object.keys(obj.works).length : 0) + (Array.isArray(obj.segments) ? obj.segments.length : 0);
     const kept = sources.length + Object.keys(works).length + segments.length;
     if (sent > 0 && kept === 0) throw new Error('백업 내용이 손상되어 불러올 수 없어요.');
-    return { settings: settings, sources: sources, works: works, positions: positions, recent: recent, segments: segments, dropped: sent - kept };
+    return { settings: settings, sources: sources, works: works, positions: positions, recent: recent, segments: segments, customCast: customCast, dropped: sent - kept };
   }
 
   importObject(obj, { merge = false } = {}) {
@@ -426,6 +479,10 @@ export class Store {
       const keys = new Set(this.data.recent.map((r) => r.workId + '|' + r.trackId));
       for (const r of incoming.recent) if (!keys.has(r.workId + '|' + r.trackId)) this.data.recent.push(r);
       this.data.recent.sort((a, b) => (b.at || 0) - (a.at || 0));
+      if (!isPlainObject(this.data.customCast)) this.data.customCast = {};
+      for (const [wid, names] of Object.entries(incoming.customCast)) {
+        this.data.customCast[wid] = cleanCastNames([...(this.data.customCast[wid] || []), ...names]);
+      }
     } else {
       this.data = Object.assign(DEFAULTS(), {
         version: 2,
@@ -435,6 +492,7 @@ export class Store {
         positions: incoming.positions,
         recent: incoming.recent,
         segments: incoming.segments,
+        customCast: incoming.customCast,
       });
     }
     const saved = this.save();
@@ -443,6 +501,7 @@ export class Store {
       sources: incoming.sources.length,
       works: Object.keys(incoming.works).length,
       segments: incoming.segments.length,
+      customCast: Object.keys(incoming.customCast).length,
       dropped: incoming.dropped,
     };
   }

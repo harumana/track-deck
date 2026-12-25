@@ -6,7 +6,7 @@
 
 검사 항목
   - 콘솔/페이지 에러 0, 가로 오버플로 0
-  - 커버플로우: 양옆 표지가 중앙을 향해 마주 보는 정방향(왼쪽 rotateY +, 오른쪽 rotateY −),
+  - 커버플로우: 양옆 표지가 바깥으로 부채처럼 펼쳐지는 정방향(왼쪽 rotateY −, 오른쪽 rotateY +),
     중앙 표지 4모서리가 뷰포트 안(클리핑 없음), 중앙이 가장 앞
   - 샘플 작품 6개 · 북마크 5개 주입 상태
   - 보안: 백업 JSON에 apiKey·token·expiresAt 제외, 스키마 검증·__proto__ 오염 차단,
@@ -166,7 +166,7 @@ GEOM_JS = r"""
     centerCover: { left: cr.left, right: cr.right, top: cr.top, bottom: cr.bottom },
     sides,
     centerInViewport: cr.left >= 0 && cr.top >= 0 && cr.right <= vw && cr.bottom <= vh,
-    sidesFaceCenter: sides.length === 2 && sides.some((s) => s.x < 0 && s.ry > 0) && sides.some((s) => s.x > 0 && s.ry < 0),
+    sidesFaceCenter: sides.length === 2 && sides.some((s) => s.x < 0 && s.ry < 0) && sides.some((s) => s.x > 0 && s.ry > 0),
     centerFront: sides.every((s) => Number(center.style.zIndex) > s.zIndex),
     emojiCount: emoji.length, emoji: emoji.slice(0, 5),
     tabs, iconCount: icons.length, iconStroke, strokes,
@@ -205,7 +205,7 @@ def main():
         check("onboard_shown_when_empty", pg.locator(".onboard").count() == 1)
         brand = pg.evaluate("({title: document.title, brand: document.querySelector('.brand')?.textContent?.trim() || '', onboard: document.querySelector('.onboard h2')?.textContent?.trim() || '', version: window.DRAMA.version})")
         check("brand_track_deck", brand["title"] == "TRACK DECK" and brand["brand"] == "TRACK DECK" and "TRACK DECK" in brand["onboard"], brand)
-        check("app_version_2_4_0", brand["version"] == "2.4.1", brand["version"])
+        check("app_version_2_5_0", brand["version"] == "2.5.0", brand["version"])
         report["shots"].append(shot(pg, "_debug_onboard.png"))
         # 온보딩: '01. 드씨 연결' → 연결 시트에 이름이 미리 채워진다 · 닫기
         pg.locator('[data-act="connect-jjoo"]').click()
@@ -226,7 +226,7 @@ def main():
         check("coverflow_sides_face_center", g["sidesFaceCenter"], g["sides"])
         check("coverflow_center_in_front", g["centerFront"], g["center"])
         check("no_color_emoji", g["emojiCount"] == 0, g["emoji"])
-        check("tabs_4", g["tabs"] == ["보관함", "북마크", "재생목록", "설정"], g["tabs"])
+        check("tabs_5", g["tabs"] == ["보관함", "성우", "북마크", "재생목록", "설정"], g["tabs"])
         check("icons_line_svg", g["iconCount"] > 10 and all(1.4 <= float(w.replace("px", "")) <= 2.2 for w in g["strokes"]), g["strokes"])
         report["shots"].append(shot(pg, "01_mobile_light_home.png"))
 
@@ -236,7 +236,17 @@ def main():
             || document.querySelector('.flow-card.side');
           const r = c.getBoundingClientRect();
           const x = parseFloat(c.style.getPropertyValue('--x'));
-          return { x: x > 0 ? r.right - 26 : r.left + 26, y: r.top + r.height / 2 };
+          const y = r.top + r.height / 2;
+          // v2.5: 옆 카드가 바깥쪽으로 기울어 가운데 카드에 가려지는 부분이 생기므로
+          // 실제로 그 카드가 잡히는(elementFromPoint) 보이는 지점을 찾아 누른다
+          const from = x > 0 ? r.right - 3 : r.left + 3;
+          const to = x > 0 ? r.left : r.right;
+          const step = x > 0 ? -3 : 3;
+          for (let px = from; (x > 0 ? px > to : px < to); px += step) {
+            const hit = document.elementFromPoint(px, y);
+            if (hit && hit.closest && hit.closest('.flow-card') === c) return { x: px, y };
+          }
+          return { x: x > 0 ? r.right - 26 : r.left + 26, y };
         }""")
         pg.mouse.click(side_box["x"], side_box["y"])
         pg.wait_for_timeout(700)

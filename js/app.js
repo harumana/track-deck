@@ -1,8 +1,9 @@
 /**
- * TRACK DECK v2.3 — 앱 화면. (구 DRAMA BOX)
- * 보관함(커버플로우·표지벽) · 북마크 · 재생목록 · 설정 네 탭
+ * TRACK DECK v2.5 — 앱 화면. (구 DRAMA BOX)
+ * 보관함(커버플로우·표지벽) · 성우별 보기 · 북마크 · 재생목록 · 설정 다섯 탭
  * + 바텀시트 플레이어 · 작품 상세 페이지 시트 · cmdk 스타일 빠른 검색 · Sonner 스타일 토스트.
  * v2.3: 별도 표지 파일이 없는 작품은 첫 MP3 트랙의 ID3v2 APIC 앨범 아트를 자동 추출한다.
+ * v2.5: data/cast.json 의 공식 성우진·제작사를 파일 태그 수정 없이 작품에 붙여 '성우별 보기' 탭을 연다.
  */
 
 import { Store } from './store.js';
@@ -24,11 +25,11 @@ const {
   safeUrl, safeImgUrl,
 } = U;
 
-const APP_VERSION = '2.4.1';
+const APP_VERSION = '2.5.0';
 const SAMPLE_KEY = 'dramabox.v1.sample';   // 이전 이름(DRAMA BOX) 때의 키 그대로 — 샘플 모드 기록도 유지
 const SPEEDS = [0.75, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0];
-const TABS = ['library', 'bookmarks', 'queue', 'settings'];
-const TITLES = { library: '보관함', bookmarks: '북마크', queue: '재생목록', settings: '설정' };
+const TABS = ['library', 'cast', 'bookmarks', 'queue', 'settings'];
+const TITLES = { library: '보관함', cast: '성우별 보기', bookmarks: '북마크', queue: '재생목록', settings: '설정' };
 
 const realStore = new Store();
 const drive = new DriveHub(realStore);
@@ -59,6 +60,14 @@ let cmdOpen = false;
 let cmdQuery = '';
 let cmdSel = 0;
 let cmdItems = [];
+
+/* v2.5 성우별 보기 상태 */
+let castLoaded = false;            // data/cast.json 을 읽었는지
+let castLoadFailed = false;
+let castQuery = '';                // 성우 검색어
+let castSel = '';                  // 지금 열어 본 성우 이름 (빈 문자열이면 성우 목록)
+let castByName = new Map();        // 정규화한 작품 이름 → { cast, maker, author, note }
+let castActorNames = new Map();    // 정규화한 성우 이름 → 화면에 보일 이름
 
 /* =========================================================
    작은 도우미
@@ -176,6 +185,7 @@ function boot() {
   drive.restoreTokens().then(() => { if (realStore.sources.length) scheduleRefresh(); });
   setTimeout(autoSync, 500);
   handleQuery();
+  loadCastData();
 }
 
 function autoSync() {
@@ -212,6 +222,7 @@ function renderView({ refresh = false } = {}) {
   const top = window.scrollY;
   renderTopbar();
   if (view === 'library') renderLibrary();
+  else if (view === 'cast') renderCast();
   else if (view === 'bookmarks') renderBookmarks();
   else if (view === 'queue') renderQueue();
   else if (view === 'settings') renderSettings();
@@ -250,6 +261,13 @@ function renderTopbar() {
     else if (scanning.size && !nWorks) sub = '드라이브에서 작품을 읽는 중…';
     else if (realStore.sources.length) sub = `작품 ${nWorks} · 드라이브 ${realStore.sources.length}${scanning.size ? ' · 읽는 중…' : ''}`;
     else sub = '트랙덱 — 오디오 드라마 보관함';
+  } else if (view === 'cast') {
+    if (sampleMode) sub = '샘플 미리보기에는 성우 정보가 없어요';
+    else {
+      const all = buildCastAggregate();
+      const matched = new Set(all.flatMap((g) => g.works.map((w) => w.id))).size;
+      sub = all.length ? `성우 ${all.length}명 · 작품 ${matched}개` : '작품 상세에서 + 성우로 태그를 붙여 보세요';
+    }
   } else if (view === 'bookmarks') {
     const segs = store.segments();
     const w = new Set(segs.map((g) => g.workId)).size;
@@ -265,7 +283,7 @@ function renderTopbar() {
 
   el.innerHTML = `
     <div class="topbar-row">
-      <span class="brand"><img class="brand-mark" src="icons/icon-192.png?v=2.4.1" alt="" width="24" height="24" decoding="async" />TRACK DECK</span>
+      <span class="brand"><img class="brand-mark" src="icons/icon-192.png?v=2.5.0" alt="" width="24" height="24" decoding="async" />TRACK DECK</span>
       <div class="topbar-actions">${actions}</div>
     </div>
     <h1 class="big-title">${TITLES[view]}</h1>
@@ -720,7 +738,7 @@ function findResume(work) {
 
 function onboardHTML() {
   return `<section class="onboard">
-    <img class="onboard-art" src="icons/icon-192.png?v=2.4.1" alt="" width="96" height="96" decoding="async" />
+    <img class="onboard-art" src="icons/icon-192.png?v=2.5.0" alt="" width="96" height="96" decoding="async" />
     <h2>TRACK DECK · 오디오 드라마 보관함</h2>
     <p>구글 드라이브에 모아 둔 오디오 드라마를 이어 듣고, 좋아하는 대사를 구간으로 저장해 반복해요.</p>
     <div class="onboard-acts">
@@ -837,7 +855,9 @@ function layoutFlow() {
     const p = FLOW_PRESET[Math.min(a, 4)];
     const dir = off < 0 ? -1 : (off > 0 ? 1 : 0);
     const x = dir * p.x;
-    const ry = -dir * p.ry;
+    // v2.5: 오른쪽 카드는 오른쪽 가장자리가 뒤로 가게(+rotateY), 왼쪽 카드는 왼쪽 가장자리가 뒤로 가게(-rotateY)
+    // → 가운데 카드 뒤에서 부채처럼 바깥쪽으로 펼쳐지는 클래식 커버플로우 방향
+    const ry = dir * p.ry;
     el.classList.toggle('on', a === 0);
     el.classList.toggle('side', a === 1);
     el.classList.toggle('far', a >= 2 && a <= 3);
@@ -934,11 +954,17 @@ function workRow(work) {
   const pct = Math.round(store.workProgress(work) * 100);
   const scanningWork = !work.scannedAt;
   const resume = findResume(work);
+  const maker = makerOf(work);
+  const cast = castOfWork(work);
+  const castLine = (maker || cast.length)
+    ? `<span class="wi-cast">${maker ? `<span class="maker-badge sm">${esc(maker)}</span>` : ''}${cast.length ? `<span class="wi-cast-names">${esc(cast.slice(0, 3).join(' · '))}${cast.length > 3 ? ` 외 ${cast.length - 3}` : ''}</span>` : ''}</span>`
+    : '';
   return `<div class="workitem" data-act="open-work" data-id="${work.id}" role="button" tabindex="0">
     ${coverHTML(work)}
     <span class="wi-main">
       <span class="wi-title">${esc(work.name)}</span>
       <span class="wi-meta"><span>${scanningWork ? '트랙 확인 중…' : n ? `트랙 ${n}` : '트랙 없음'}</span>${pct ? `<span class="dot"></span><span class="wi-pct">${pct}%</span>` : ''}</span>
+      ${castLine}
       ${pct > 0 ? `<span class="wi-bar"><i style="width:${pct}%"></i></span>` : ''}
     </span>
     <button class="wi-play" type="button" data-act="row-play" data-id="${work.id}" aria-label="${esc(work.name)} ${resume ? '이어 듣기' : '재생'}">${icon('play')}</button>
@@ -948,12 +974,283 @@ function workRow(work) {
 function workTile(work) {
   const pct = Math.round(store.workProgress(work) * 100);
   const n = (work.tracks || []).length;
+  const maker = makerOf(work);
   return `<button class="tile" type="button" data-act="open-work" data-id="${work.id}">
     ${coverHTML(work)}
     <b>${esc(work.name)}</b>
-    <small>트랙 ${n}${pct ? ` · ${pct}% 들음` : ''}</small>
+    <small>트랙 ${n}${maker ? ` · ${esc(maker)}` : ''}${pct ? ` · ${pct}% 들음` : ''}</small>
     ${pct > 0 ? `<span class="tbar"><i style="width:${pct}%"></i></span>` : ''}
   </button>`;
+}
+
+/* =========================================================
+   v2.5 성우별 보기 — data/cast.json (파일 태그 수정 없이)
+   ---------------------------------------------------------
+   · 작품 이름은 NFC·대소문자·공백·특수문자를 걷어 낸 키로 유연하게 연결한다
+   · 스낵보이스처럼 폴더 자체가 성우 이름인 소스는 작품 이름이 성우 이름과
+     정확히 같으면 그 성우 페이지에 함께 묶는다
+   · 작품 상세의 '+ 성우'로 붙인 커스텀 성우는 store.customCast(이 기기에만)에 남는다
+   ========================================================= */
+const castNorm = (s) => String(s || '').normalize('NFC').toLowerCase().replace(/[^0-9a-z가-힣]+/g, '');
+
+async function loadCastData() {
+  try {
+    const res = await fetch(BASE + 'data/cast.json', { cache: 'no-cache' });
+    if (!res.ok) throw new Error('cast ' + res.status);
+    const json = await res.json();
+    buildCastIndex(json);
+    castLoaded = true;
+    castLoadFailed = false;
+  } catch (e) {
+    castLoadFailed = true;
+    console.warn('cast data', e);
+  }
+  if (view === 'cast') renderView({ refresh: true });
+  else if (realStore.works.length || workOpen) scheduleRefresh();
+}
+
+function buildCastIndex(json) {
+  const works = json && typeof json === 'object' && json.works && typeof json.works === 'object' ? json.works : {};
+  const byName = new Map();
+  const actors = new Map();
+  for (const [name, info] of Object.entries(works)) {
+    const cast = Array.isArray(info?.cast) ? info.cast.map((x) => String(x || '').trim()).filter(Boolean) : [];
+    byName.set(castNorm(name), {
+      cast,
+      maker: String(info?.maker || '').trim(),
+      author: String(info?.author || '').trim(),
+      note: String(info?.note || '').trim(),
+    });
+    for (const a of cast) {
+      const k = castNorm(a);
+      if (k && !actors.has(k)) actors.set(k, a);
+    }
+  }
+  castByName = byName;
+  castActorNames = actors;
+}
+
+function castEntryFor(work) {
+  if (!work || !castByName.size) return null;
+  return castByName.get(castNorm(work.name)) || null;
+}
+
+function makerOf(work) {
+  return castEntryFor(work)?.maker || '';
+}
+
+/** 작품 하나에 붙는 성우 목록 — 공식 성우진 + 성우 이름 폴더(스낵보이스) + 커스텀 태그 */
+function castOfWork(work) {
+  const out = [];
+  const seen = new Set();
+  const add = (n) => {
+    const name = String(n || '').trim();
+    const k = castNorm(name);
+    if (!name || !k || seen.has(k)) return;
+    seen.add(k);
+    out.push(name);
+  };
+  const entry = castEntryFor(work);
+  if (entry) entry.cast.forEach(add);
+  const byFolder = castActorNames.get(castNorm(work?.name));
+  if (byFolder) add(byFolder);
+  for (const n of store.customCast(work?.id)) add(n);
+  return out;
+}
+
+/** 지금 저장소의 작품을 성우별로 모은다 — 출연 편수 많은 순, 같으면 이름 순 */
+function buildCastAggregate() {
+  const map = new Map();
+  const add = (name, work) => {
+    const k = castNorm(name);
+    if (!k) return;
+    if (!map.has(k)) map.set(k, { name, works: [] });
+    const g = map.get(k);
+    if (!g.works.some((w) => w.id === work.id)) g.works.push(work);
+  };
+  for (const w of store.works) {
+    const entry = castEntryFor(w);
+    if (entry) for (const a of entry.cast) add(a, w);
+    const byFolder = castActorNames.get(castNorm(w.name));
+    if (byFolder) add(byFolder, w);
+    for (const a of store.customCast(w.id)) add(a, w);
+  }
+  const list = Array.from(map.values()).map((g) => ({
+    name: g.name,
+    works: g.works.slice().sort((a, b) => (a.order || 0) - (b.order || 0) || nat(a.name, b.name)),
+  }));
+  list.forEach((g) => { g.count = g.works.length; });
+  list.sort((a, b) => b.count - a.count || nat(a.name, b.name));
+  return list;
+}
+
+function castRowHTML(g) {
+  const [c1, c2] = U.gradientFor(g.name);
+  const makers = Array.from(new Set(g.works.map(makerOf).filter(Boolean)));
+  return `<button class="cast-row" type="button" data-act="cast-open" data-name="${esc(g.name)}">
+    <span class="cast-ava" style="--c1:${c1};--c2:${c2}">${esc(initialOf(g.name))}</span>
+    <span class="cast-main"><b>${esc(g.name)}</b>${makers.length ? `<small>${esc(makers.join(' · '))}</small>` : ''}</span>
+    <span class="cast-count">${g.count}편</span>
+    <span class="cast-chev">${icon('chev-right')}</span>
+  </button>`;
+}
+
+function drawCastList() {
+  const host = $('#castList');
+  if (!host) return;
+  const q = castNorm(castQuery);
+  const all = buildCastAggregate();
+  const list = q ? all.filter((g) => castNorm(g.name).includes(q)) : all;
+  const count = $('#castCount');
+  if (count) count.textContent = q ? `${list.length}명 / ${all.length}명` : `${all.length}명`;
+  if (!list.length) {
+    host.innerHTML = `<div class="empty" style="padding:30px 14px"><div class="e-ico">${icon('mic')}</div><h3>${q ? '일치하는 성우가 없어요' : '아직 성우 정보가 없어요'}</h3><p>${q ? '다른 이름으로 찾아보세요.' : '작품 상세 화면에서 <b>+ 성우</b>를 눌러 직접 추가할 수 있어요.'}</p></div>`;
+    return;
+  }
+  host.innerHTML = `<div class="cast-list">${list.map(castRowHTML).join('')}</div>`;
+}
+
+function castWorkCard(work, current) {
+  const entry = castEntryFor(work);
+  const maker = entry?.maker || '';
+  const cast = castOfWork(work);
+  const n = (work.tracks || []).length;
+  const pct = Math.round(store.workProgress(work) * 100);
+  const chips = cast.map((name) => `<button class="cast-chip${castNorm(name) === castNorm(current) ? ' on' : ''}" type="button" data-act="cast-open" data-name="${esc(name)}">${esc(name)}</button>`).join('');
+  return `<div class="cast-card" role="button" tabindex="0" data-act="open-work" data-id="${work.id}">
+    ${coverHTML(work)}
+    <span class="cc-main">
+      <span class="cc-title">${esc(work.name)}</span>
+      <span class="cc-badges">${maker ? `<span class="maker-badge">${esc(maker)}</span>` : ''}${entry?.author ? `<span class="cc-author">원작 ${esc(entry.author)}</span>` : ''}<span class="cc-meta">트랙 ${n}${pct ? ` · ${pct}% 들음` : ''}</span></span>
+      ${chips ? `<span class="cc-cast">${chips}</span>` : ''}
+    </span>
+    <button class="wi-play" type="button" data-act="row-play" data-id="${work.id}" aria-label="${esc(work.name)} 재생">${icon('play')}</button>
+  </div>`;
+}
+
+function renderCastDetail(el, g, all) {
+  const rank = all.findIndex((x) => x.name === g.name) + 1;
+  const makers = Array.from(new Set(g.works.map(makerOf).filter(Boolean)));
+  const [c1, c2] = U.gradientFor(g.name);
+  el.innerHTML = `
+    <div class="cast-detail-head">
+      <button class="icon-btn" type="button" data-act="cast-back" aria-label="성우 목록으로">${icon('chev-left')}</button>
+      <span class="cast-ava lg" style="--c1:${c1};--c2:${c2}">${esc(initialOf(g.name))}</span>
+      <div class="cdh-main">
+        <h2>${esc(g.name)}</h2>
+        <p>출연 ${g.count}편${rank ? ` · ${rank}위` : ''}${makers.length ? ` · ${esc(makers.join(' · '))}` : ''}</p>
+      </div>
+    </div>
+    <div class="cast-works">${g.works.map((w) => castWorkCard(w, g.name)).join('')}</div>`;
+}
+
+function renderCast() {
+  const el = $('#view-cast');
+  if (!el) return;
+  if (sampleMode) {
+    el.innerHTML = `<div class="empty"><div class="e-ico">${icon('mic')}</div><h3>샘플에는 성우 정보가 없어요</h3><p>드라이브를 연결하면 53작품의<br>성우진을 이름별로 모아 볼 수 있어요.</p><button class="btn primary" type="button" data-act="connect-jjoo">${icon('drive')}드라이브 연결</button></div>`;
+    return;
+  }
+  if (!castLoaded) {
+    el.innerHTML = `<div class="empty"><div class="e-ico">${icon(castLoadFailed ? 'alert' : 'refresh', castLoadFailed ? '' : 'spin')}</div><h3>${castLoadFailed ? '성우 정보를 불러오지 못했어요' : '성우 정보를 불러오는 중…'}</h3><p>${castLoadFailed ? '잠시 후 다시 열어 주세요.' : '잠시만 기다려 주세요.'}</p></div>`;
+    return;
+  }
+  const all = buildCastAggregate();
+  if (castSel) {
+    const g = all.find((x) => x.name === castSel);
+    if (g) { renderCastDetail(el, g, all); wireImgFallbacks(el); return; }
+    castSel = '';
+  }
+  el.innerHTML = `
+    <div class="cast-search">
+      <svg class="ic" aria-hidden="true"><use href="#i-search"/></svg>
+      <input id="castSearch" type="search" value="${esc(castQuery)}" placeholder="성우 이름 검색" autocomplete="off" spellcheck="false" enterkeyhint="search" />
+      <button class="cast-search-x" type="button" data-act="cast-clear" aria-label="검색 지우기" ${castQuery ? '' : 'hidden'}>${icon('close')}</button>
+    </div>
+    <div class="sec-head"><h2>출연 많은 성우</h2><span class="count" id="castCount"></span></div>
+    <div id="castList"></div>`;
+  drawCastList();
+}
+
+/** 작품 상세의 성우 칩 + 제작사 배지 (+ 성우 버튼은 상세에서만) */
+function castBadgesHTML(work, { editable = false } = {}) {
+  const entry = castEntryFor(work);
+  const maker = entry?.maker || '';
+  const cast = castOfWork(work);
+  if (!maker && !cast.length && !editable) return '';
+  const custom = new Set(store.customCast(work.id).map((x) => castNorm(x)));
+  return `<div class="ws-cast">
+    ${maker ? `<span class="maker-badge">${esc(maker)}</span>` : ''}
+    ${cast.map((n) => `<button class="cast-chip${custom.has(castNorm(n)) ? ' custom' : ''}" type="button" data-act="cast-open" data-name="${esc(n)}">${esc(n)}</button>`).join('')}
+    ${editable ? `<button class="cast-add" type="button" data-act="cast-edit" data-id="${work.id}">${icon('plus')}성우</button>` : ''}
+  </div>`;
+}
+
+function openCastByName(name) {
+  const key = String(name || '').trim();
+  if (!key) return;
+  castSel = key;
+  castQuery = '';
+  if (workOpen) closeWorkScreen(false, { instant: true });
+  if (view !== 'cast') setView('cast');
+  else renderView();
+  window.scrollTo(0, 0);
+}
+
+function openCastEditSheet(workId) {
+  const work = store.work(workId);
+  if (!work) return;
+  const entry = castEntryFor(work);
+  const official = entry ? entry.cast : [];
+  const customHTML = () => {
+    const cur = store.customCast(workId);
+    return cur.length
+      ? cur.map((n) => `<span class="cast-chip custom">${esc(n)}<button type="button" data-x="rm" data-name="${esc(n)}" aria-label="${esc(n)} 빼기">${icon('close')}</button></span>`).join('')
+      : '<span class="hint">아직 없어요.</span>';
+  };
+  const { el } = openSheet({
+    title: '성우 직접 추가',
+    desc: `‘${esc(work.name)}’에 성우를 톡 붙여요. 직접 추가한 성우는 이 기기에만 저장돼요.`,
+    body: `
+      ${official.length ? `<div class="field"><label>공식 성우</label><div class="cast-edit-chips">${official.map((n) => `<span class="cast-chip static">${esc(n)}</span>`).join('')}</div></div>` : ''}
+      <div class="field">
+        <label for="castAddInput">성우 이름</label>
+        <div class="cast-add-row">
+          <input class="input" id="castAddInput" placeholder="예: 손수호, 박성영" autocomplete="off" spellcheck="false" />
+          <button class="btn primary sm" type="button" data-x="add">${icon('plus')}추가</button>
+        </div>
+        <p class="hint">쉼표로 여러 명을 한 번에 넣을 수 있어요.</p>
+      </div>
+      <div class="field"><label>내가 추가한 성우</label><div class="cast-edit-chips" id="customCastList">${customHTML()}</div></div>`,
+    foot: `<button class="btn ghost" type="button" data-x="close">닫기</button>`,
+  });
+  const input = el.querySelector('#castAddInput');
+  const listEl = el.querySelector('#customCastList');
+  const refresh = () => {
+    listEl.innerHTML = customHTML();
+    if (workOpen === workId) renderWorkPage(true);
+    if (view === 'cast') renderView({ refresh: true });
+    renderTopbar();
+  };
+  const addNames = () => {
+    const names = input.value.split(/[,，、\n]+/).map((s) => s.trim()).filter(Boolean);
+    if (!names.length) { toast('성우 이름을 입력해 주세요.', { error: true }); input.focus(); return; }
+    const before = store.customCast(workId).length;
+    const saved = store.setCustomCast(workId, [...store.customCast(workId), ...names]);
+    input.value = '';
+    refresh();
+    toast(saved.length > before ? `성우 ${saved.length - before}명을 추가했어요` : '이미 추가된 성우예요');
+  };
+  el.querySelector('[data-x="add"]').onclick = addNames;
+  el.querySelector('[data-x="close"]').onclick = () => closeSheet();
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addNames(); } });
+  listEl.addEventListener('click', (e) => {
+    const rm = e.target.closest('[data-x="rm"]');
+    if (!rm) return;
+    store.removeCustomCast(workId, rm.dataset.name);
+    refresh();
+    toast('성우를 뺐어요');
+  });
 }
 
 /* =========================================================
@@ -1048,6 +1345,7 @@ function renderWorkPage(keepScroll = false) {
         ${coverHTML(work)}
         <h1>${esc(work.name)}</h1>
         <p class="meta">${source && source.kind !== 'sample' ? `${esc(source.label)} · ` : ''}${esc(workMeta(work))}</p>
+        ${castBadgesHTML(work, { editable: true })}
         ${pct > 0 ? `<div class="ws-progress"><span>${pct}%</span><span class="bar"><i style="width:${pct}%"></i></span><span>${n}트랙</span></div>` : ''}
       </div>
       <div class="ws-acts">
@@ -2248,6 +2546,8 @@ function addSourceSheet(prefill = {}) {
   const hasKey = !!prefill.apiKey;
   const editId = prefill.editId || '';
   let kind = prefill.kind || (hasKey ? 'public' : 'oauth');
+  // v2.5: 이미 유효한 토큰이 있는 계정이 있으면 로그인 창 없이 그 계정으로 폴더만 추가한다
+  const reuse = editId ? null : drive.reusableAccount();
   const { el } = openSheet({
     title: editId ? 'API 키 입력' : '드라이브 연결',
     desc: editId
@@ -2272,6 +2572,7 @@ function addSourceSheet(prefill = {}) {
         <p class="hint">링크 공유된 폴더를 로그인 없이 읽을 때 써요. Google Cloud 콘솔에서 Drive API 키를 만들 수 있어요.</p>
       </div>
       <p class="hint" id="connHint">${kind === 'public' ? '공개 링크로 공유된 폴더만 읽을 수 있어요.' : '계정 연결은 읽기 전용(drive.readonly) 권한만 요청해요.'}</p>
+      <button class="alt-account" type="button" id="altAccountBtn" hidden>다른 구글 계정으로 연결</button>
     `,
     foot: `<button class="btn ghost" type="button" data-x="cancel">취소</button><button class="btn primary" type="button" data-x="add">${editId ? '저장' : '연결하기'}</button>`,
   });
@@ -2282,20 +2583,38 @@ function addSourceSheet(prefill = {}) {
   const keyField = el.querySelector('#keyField');
   const hint = el.querySelector('#connHint');
   const tabs = el.querySelectorAll('[data-kind]');
+  const addBtn = el.querySelector('[data-x="add"]');
+  const altBtn = el.querySelector('#altAccountBtn');
+  let adding = false;
+
+  const syncKind = () => {
+    keyField.hidden = kind !== 'public';
+    const canReuse = kind === 'oauth' && !!reuse && drive.isConnected(realStore.source(reuse.id));
+    if (kind === 'oauth' && canReuse) {
+      addBtn.innerHTML = `${icon('check')}<span class="reuse-label"><span>연결된 계정으로 바로 추가</span><small>(${esc(reuse.email)})</small></span>`;
+      addBtn.classList.add('reuse-wide');
+      altBtn.hidden = false;
+      hint.textContent = '이미 연결된 Google 계정을 그대로 써서 로그인 창 없이 폴더만 추가해요.';
+    } else {
+      addBtn.textContent = editId ? '저장' : '연결하기';
+      addBtn.classList.remove('reuse-wide');
+      altBtn.hidden = true;
+      hint.textContent = kind === 'public'
+        ? '공개 링크로 공유된 폴더만 읽을 수 있어요.'
+        : '계정 연결은 읽기 전용(drive.readonly) 권한만 요청해요.';
+    }
+  };
+  syncKind();
   tabs.forEach((b) => {
     b.onclick = () => {
       kind = b.dataset.kind;
       tabs.forEach((x) => x.classList.toggle('on', x === b));
-      keyField.hidden = kind !== 'public';
-      hint.textContent = kind === 'public'
-        ? '공개 링크로 공유된 폴더만 읽을 수 있어요.'
-        : '계정 연결은 읽기 전용(drive.readonly) 권한만 요청해요.';
+      syncKind();
     };
   });
 
-  const addBtn = el.querySelector('[data-x="add"]');
-  el.querySelector('[data-x="cancel"]').onclick = () => closeSheet();
-  addBtn.onclick = async () => {
+  const runAdd = async ({ freshAccount = false } = {}) => {
+    if (adding) return;
     const folderId = extractFolderId(folderEl.value);
     const label = labelEl.value.trim();
     const apiKey = keyEl.value.trim();
@@ -2324,22 +2643,35 @@ function addSourceSheet(prefill = {}) {
       closeSheet();
       return;
     }
-    setBusy(addBtn, true, kind === 'oauth' ? '계정 확인 중…' : '폴더 확인 중…');
+    // 이미 연결된 계정 재사용 — freshAccount('다른 구글 계정으로 연결')가 아니면 팝업 없이 그대로 쓴다
+    const fresh = reuse && !freshAccount ? realStore.source(reuse.id) : null;
+    const useReuse = kind === 'oauth' && !!fresh && drive.isConnected(fresh);
+    const account = useReuse ? drive.reuseAccount(fresh) : null;
+    adding = true;
+    altBtn.disabled = true;
+    setBusy(addBtn, true, useReuse || kind === 'public' ? '폴더 확인 중…' : '계정 확인 중…');
     try {
-      await connectSource({ kind, label, folderId, apiKey });
+      await connectSource({ kind, label, folderId, apiKey, account });
       closeSheet();
       if (sampleMode) { sampleMode = false; store = realStore; flowIndex = 0; bmSeeded = false; bmOpen.clear(); }
       setView('library');
-      toast('연결했어요. 작품을 읽어 오는 중…');
+      toast(useReuse ? `연결된 계정(${account.email})으로 추가했어요. 작품을 읽어 오는 중…` : '연결했어요. 작품을 읽어 오는 중…');
     } catch (e) {
       handleDriveError(e);
       setBusy(addBtn, false);
+      adding = false;
+      altBtn.disabled = false;
+      return;
     }
   };
+
+  el.querySelector('[data-x="cancel"]').onclick = () => closeSheet();
+  addBtn.onclick = () => runAdd();
+  altBtn.onclick = () => runAdd({ freshAccount: true });
   if (prefill.auto) setTimeout(() => { if (!folderEl.value) folderEl.focus(); }, 120);
 }
 
-async function connectSource({ kind, label, folderId, apiKey }) {
+async function connectSource({ kind, label, folderId, apiKey, account = null }) {
   if (kind === 'public') {
     const tmp = { id: 'tmp_' + Date.now(), kind: 'public', apiKey, folderId };
     const children = await drive.listFolder(tmp, folderId);
@@ -2348,14 +2680,19 @@ async function connectSource({ kind, label, folderId, apiKey }) {
     await scanSource(source);
     return source;
   }
-  const acct = await drive.connectAccount();
+  // account 가 있으면(이미 연결된 계정) 로그인 창 없이 그 토큰·이메일을 그대로 재사용한다 (v2.5)
+  const acct = account || await drive.connectAccount();
   const source = realStore.addSource({
     kind: 'oauth', label: label || '내 드라이브', folderId,
     token: acct.token, expiresAt: acct.expiresAt, email: acct.email, name: acct.name,
   });
   try {
     const children = await drive.listFolder(source, folderId);
-    if (!children.length) throw new DriveError('폴더가 비어 있어요. 폴더 ID를 확인해 주세요.');
+    if (!children.length) {
+      throw new DriveError(account
+        ? '폴더가 비어 있어요 — 다른 계정 권한일 수 있어요. ‘다른 구글 계정으로 연결’로 다시 시도해 보세요.'
+        : '폴더가 비어 있어요. 이 폴더는 다른 계정 권한일 수 있어요 — ‘다른 구글 계정으로 연결’로 다시 시도해 보세요.', 400);
+    }
   } catch (e) {
     realStore.removeSource(source.id);
     throw e;
@@ -2504,6 +2841,15 @@ function bindGlobal() {
     if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openPlayer(); }
   });
 
+  /* 성우 검색 입력 (v2.5) */
+  document.addEventListener('input', (e) => {
+    if (!e.target || e.target.id !== 'castSearch') return;
+    castQuery = e.target.value;
+    const x = document.querySelector('.cast-search-x');
+    if (x) x.hidden = !castQuery;
+    drawCastList();
+  });
+
   /* 빠른 검색 입력 */
   const cmdInput = $('#cmdInput');
   cmdInput.addEventListener('input', () => { cmdQuery = cmdInput.value; cmdSel = 0; renderCmd(); });
@@ -2561,6 +2907,16 @@ function bindGlobal() {
       case 'flow-open': { const w = flowItems[flowIndex]; if (w) openWorkScreen(w.id); break; }
 
       case 'open-work': openWorkScreen(id); break;
+      case 'cast-open': openCastByName(t.dataset.name); break;
+      case 'cast-back': castSel = ''; castQuery = ''; renderView(); window.scrollTo(0, 0); break;
+      case 'cast-clear': {
+        castQuery = '';
+        renderCast();
+        const inp = $('#castSearch');
+        if (inp) inp.focus();
+        break;
+      }
+      case 'cast-edit': e.stopPropagation(); openCastEditSheet(id); break;
       case 'close-work': closeWorkScreen(); break;
       case 'work-more': openWorkMenu(); break;
       case 'work-play': { const work = store.work(workOpen); if (work) resumeWork(work); break; }
@@ -2764,6 +3120,22 @@ window.DRAMA = {
   enableSample, disableSample, setView, renderView, openSearch, closeSearch,
   openWorkScreen, closeWorkScreen, openPlayer, closePlayer,
   playWork, playTrackOnly, playSavedSegment, quickSaveSegment, setFlow,
+  // v2.5 성우별 보기 — QA·디버그용
+  cast: {
+    get loaded() { return castLoaded; },
+    get failed() { return castLoadFailed; },
+    get selected() { return castSel; },
+    get query() { return castQuery; },
+    norm: castNorm,
+    entryFor: castEntryFor,
+    makerOf,
+    castOfWork,
+    aggregate: buildCastAggregate,
+    open: openCastByName,
+    back() { castSel = ''; castQuery = ''; renderView(); },
+    setQuery(q) { castQuery = q; drawCastList(); },
+    reload: loadCastData,
+  },
   get view() { return view; },
   get flowIndex() { return flowIndex; },
   ID3: { parseId3Header, parseId3Cover, ID3_RANGE_BYTES, ID3_MAX_TAG_BYTES },

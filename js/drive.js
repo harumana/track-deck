@@ -258,7 +258,35 @@ export class DriveHub {
   }
 
   _connected(source) {
-    return !!(source.token && Date.now() < source.expiresAt - 30_000);
+    return !!(source && source.token && Date.now() < source.expiresAt - 30_000);
+  }
+
+  /** 이 계정의 토큰이 아직 살아 있는지 (v2.5 — 폴더 추가 때 계정 재사용 판단) */
+  isConnected(source) {
+    return this._connected(source);
+  }
+
+  /**
+   * 폴더를 하나 더 추가할 때 로그인 팝업 없이 그대로 쓸 수 있는 계정 (v2.5).
+   * 아직 유효한 토큰과 이메일이 있는 OAuth 연결 중 가장 최근에 붙인 계정을 고른다.
+   */
+  reusableAccount() {
+    const list = this.store.sources.filter((s) => s
+      && s.kind === 'oauth' && this._connected(s) && s.email);
+    if (!list.length) return null;
+    list.sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
+    return list[0];
+  }
+
+  /** 다시 고르지 않고 그대로 재사용할 계정 정보 — 토큰이 만료됐으면 null */
+  reuseAccount(source) {
+    if (!this._connected(source)) return null;
+    return {
+      token: source.token,
+      expiresAt: source.expiresAt,
+      email: source.email || '',
+      name: source.name || '',
+    };
   }
 
   /** 유효한 토큰 확보 — 만료거나 force(401 응답)면 조용히 갱신, 그래도 안 되면 재연결 필요 */

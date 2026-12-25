@@ -332,7 +332,14 @@ def main():
             return pg.evaluate("""() => {
               const c = [...document.querySelectorAll('.flow-card.side')].find((el) => parseFloat(el.style.getPropertyValue('--x')) > 0);
               const r = c.getBoundingClientRect();
-              return { x: r.right - 26, y: r.top + r.height / 2, i: Number(c.dataset.i) };
+              const y = r.top + r.height / 2;
+              // v2.5: 옆 카드가 바깥쪽으로 기울어 가운데 카드에 가려지는 부분이 생기므로
+              // 실제로 그 카드가 잡히는(elementFromPoint) 보이는 지점을 찾아 쓴다
+              for (let px = r.right - 3; px > r.left; px -= 3) {
+                const hit = document.elementFromPoint(px, y);
+                if (hit && hit.closest && hit.closest('.flow-card') === c) return { x: px, y, i: Number(c.dataset.i) };
+              }
+              return { x: r.right - 26, y, i: Number(c.dataset.i) };
             }""")
 
         def flow_state():
