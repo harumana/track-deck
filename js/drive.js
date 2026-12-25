@@ -348,6 +348,46 @@ export class DriveHub {
   }
 
   /**
+   * 파일의 일부 구간만 Range 요청으로 받는다 (v2.3 — MP3 내장 커버의 ID3v2 헤더·태그 읽기용).
+   * start·end는 0부터 세는 바이트 위치(양끝 포함). 50~150MB 파일 전체를 받는 일이 없도록
+   * 서버가 Range를 무시하고 200으로 전체를 보내더라도 필요한 길이만큼만 읽고 스트림을 끊는다.
+   */
+  async fetchMediaRange(source, fileId, start, end) {
+    if (!source || !fileId) throw new DriveError('파일 정보를 찾을 수 없어요.', 400);
+    const from = Math.max(0, Number(start) || 0);
+    const to = Math.max(from, Number(end) || from);
+    const want = to - from + 1;
+    const url = `${API}/files/${encodeURIComponent(fileId)}?${qs({ alt: 'media', supportsAllDrives: 'true' })}`;
+    const res = await this.api(source, url, { headers: { Range: `bytes=${from}-${to}` } });
+    if (res.status === 206) {
+      const buf = new Uint8Array(await res.arrayBuffer());
+      return buf.length > want ? buf.subarray(0, want) : buf;
+    }
+    // 200: Range를 무시한 응답 — 전체를 내려받지 않고 want 바이트에서 끊는다
+    const out = new Uint8Array(want);
+    let got = 0;
+    const reader = res.body && res.body.getReader ? res.body.getReader() : null;
+    if (reader) {
+      try {
+        while (got < want) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const take = Math.min(value.length, want - got);
+          out.set(value.subarray(0, take), got);
+          got += take;
+        }
+      } finally {
+        try { await reader.cancel(); } catch {}
+      }
+    } else {
+      const all = new Uint8Array(await res.arrayBuffer());
+      got = Math.min(all.length, want);
+      out.set(all.subarray(0, got), 0);
+    }
+    return out.subarray(0, got);
+  }
+
+  /**
    * 앨범 커버 이미지를 Authorization: Bearer 헤더로 직접 받는다.
    * 서비스 워커(_drive 프록시)를 거치지 않으므로 SW 미등록·미제어·토큰 미전달 상태에서도 동작한다.
    * 401이면 api()가 토큰을 갱신해 한 번 더 시도한다.

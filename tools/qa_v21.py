@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TRACK DECK v2.2 QA — Playwright 검증. (구 DRAMA BOX v2.1)
+"""TRACK DECK v2.3 QA — Playwright 검증. (구 DRAMA BOX v2.1; v2.3에서 버전 표기 갱신)
 
   1) 커버플로우: 표지(.flow-card) 위에서 직접 드래그/터치 스와이프 → 좌·우 카드 회전,
      스와이프 직후 작품 화면이 잘못 열리지 않음, 짧은 탭(이동 < 10px)은 정상 동작, 세로 끌기는 스와이프 아님.

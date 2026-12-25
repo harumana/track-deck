@@ -1,7 +1,8 @@
 /**
- * TRACK DECK v2.2 — 앱 화면. (구 DRAMA BOX)
+ * TRACK DECK v2.3 — 앱 화면. (구 DRAMA BOX)
  * 보관함(커버플로우·표지벽) · 북마크 · 재생목록 · 설정 네 탭
  * + 바텀시트 플레이어 · 작품 상세 페이지 시트 · cmdk 스타일 빠른 검색 · Sonner 스타일 토스트.
+ * v2.3: 별도 표지 파일이 없는 작품은 첫 MP3 트랙의 ID3v2 APIC 앨범 아트를 자동 추출한다.
  */
 
 import { Store } from './store.js';
@@ -11,6 +12,7 @@ import {
 } from './drive.js';
 import { Player } from './player.js';
 import * as Cache from './cache.js';
+import { ID3_RANGE_BYTES, ID3_MAX_TAG_BYTES, parseId3Header, parseId3Cover } from './id3.js';
 import {
   SAMPLE_SOURCE, SAMPLE_WORKS, SAMPLE_SEGMENTS, SAMPLE_POSITIONS, SAMPLE_RECENT, sampleAudioUrl,
 } from './sample.js';
@@ -22,7 +24,7 @@ const {
   safeUrl, safeImgUrl,
 } = U;
 
-const APP_VERSION = '2.2.0';
+const APP_VERSION = '2.3.0';
 const SAMPLE_KEY = 'dramabox.v1.sample';   // 이전 이름(DRAMA BOX) 때의 키 그대로 — 샘플 모드 기록도 유지
 const SPEEDS = [0.75, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0];
 const TABS = ['library', 'bookmarks', 'queue', 'settings'];
@@ -324,6 +326,8 @@ function carouselItems() {
    · OAuth: ① 고해상도 썸네일(coverThumb)을 먼저 시도 → 실패하면
             ② Authorization: Bearer로 alt=media 원본을 fetch 해 blob URL로 그린다.
             (googleapis는 CORS를 허용하므로 서비스 워커·토큰 전달에 기대지 않는다)
+   · 별도 이미지 파일(coverId)이 없으면(v2.3) 첫 트랙 MP3의 ID3v2 APIC 앨범 아트를
+     Range 요청(128KB → 필요 시 태그 끝까지만, 최대 4MB)으로 꺼내 IndexedDB coverCache에 영구 캐시한다.
    · 실패는 메모리에 기억해 두고 <img>를 지우지 않은 채 .cover-broken으로 내린다.
      토큰이 갱신·재연결되면(clearCoverFailures) 다시 불러온다.
    ========================================================= */
@@ -333,14 +337,47 @@ const coverFailed = new Set();      // key — 실패 기억
 const coverThumbFailed = new Set(); // 실패한 썸네일 주소
 let coverScrollBound = false;
 
+/* v2.3 — MP3 내장 APIC 커버 (작품 id 기준) */
+const apicUrls = new Map();         // workId → blob URL
+const apicPending = new Map();      // workId → Promise<string|null>
+const apicNone = new Set();         // workId — APIC 없음 (IndexedDB에 none 캐시)
+const apicFailed = new Set();       // workId — 일시적 실패 (토큰 갱신·재읽기 때 다시 시도)
+const COVER_MAX_CONCURRENT = 3;     // 커버 네트워크 요청 동시 실행 수
+let coverRunning = 0;
+const coverTasks = [];
+
+/** 커버 요청(별도 이미지·APIC)을 최대 3개까지만 동시에 실행한다 */
+function withCoverSlot(task) {
+  return new Promise((resolve, reject) => {
+    const run = () => {
+      coverRunning += 1;
+      Promise.resolve().then(task).then(resolve, reject).finally(() => {
+        coverRunning -= 1;
+        const next = coverTasks.shift();
+        if (next) next();
+      });
+    };
+    if (coverRunning < COVER_MAX_CONCURRENT) run(); else coverTasks.push(run);
+  });
+}
+
 function coverKey(work) {
   return work && work.coverId ? `${work.sourceId}:${work.coverId}` : '';
 }
 
+/** 별도 표지 파일 없이도 첫 트랙에서 ID3v2 APIC 커버를 꺼낼 수 있는 작품인가 */
+function apicEligible(work) {
+  if (!work || work.coverId) return false;
+  const source = store.source(work.sourceId);
+  if (!source || (source.kind !== 'oauth' && source.kind !== 'public')) return false;
+  return !!(work.tracks && work.tracks.length && work.tracks[0] && work.tracks[0].id);
+}
+
 function coverSrc(work) {
-  if (!work || !work.coverId) return '';
+  if (!work) return '';
   const source = store.source(work.sourceId);
   if (!source || source.kind === 'sample') return '';
+  if (!work.coverId) return apicUrls.get(work.id) || '';
   if (source.kind === 'oauth') {
     const blob = coverBlobs.get(coverKey(work));
     if (blob) return blob;
@@ -350,9 +387,18 @@ function coverSrc(work) {
 }
 
 function coverImgHTML(work, { lazy = true } = {}) {
-  if (!work || !work.coverId || settings().artHidden) return '';
+  if (!work || settings().artHidden) return '';
   const source = store.source(work.sourceId);
   if (!source || source.kind === 'sample') return '';
+  if (!work.coverId) {
+    // 1순위인 별도 표지 파일이 없다 → MP3 내장 APIC 커버
+    if (!apicEligible(work)) return '';
+    const id = work.id;
+    if (apicNone.has(id) || apicFailed.has(id)) return '';
+    const url = apicUrls.get(id);
+    if (url) return `<img src="${esc(url)}" alt="" decoding="async" data-cover="apic" data-apic-work="${esc(id)}" />`;
+    return `<img alt="" decoding="async" data-cover="apic" data-apic-work="${esc(id)}" data-cover-key="apic:${esc(id)}" />`;
+  }
   if (source.kind === 'public') {
     const src = coverSrc(work);
     return src ? `<img src="${esc(src)}" alt=""${lazy ? ' loading="lazy"' : ''} decoding="async" data-cover="public" />` : '';
@@ -384,14 +430,25 @@ function wireImgFallbacks(root) {
     if (img.dataset.wired) return;
     img.dataset.wired = '1';
     img.addEventListener('error', () => onCoverError(img));
-    if (img.dataset.cover === 'oauth' && !img.getAttribute('src') && img.dataset.coverFailed !== '1') queueCoverLoad(img);
+    const kind = img.dataset.cover;
+    if ((kind === 'oauth' || kind === 'apic') && !img.getAttribute('src') && img.dataset.coverFailed !== '1') queueCoverLoad(img);
   });
 }
 
 function isCoverNearViewport(img) {
   if (!img.isConnected) return false;
-  const r = img.getBoundingClientRect();
-  if (r.width === 0 && r.height === 0) return true;   // 숨겨진 화면(플레이어·다른 탭)은 필요할 때 쓰이므로 바로 받는다
+  // 커버플로우에서 화면에 보이는 카드(가운데·양옆)만 먼저 불러온다
+  const flowCard = img.closest('.flow-card');
+  if (flowCard && !flowCard.classList.contains('on') && !flowCard.classList.contains('side')) return false;
+  let r = img.getBoundingClientRect();
+  if (r.width === 0 && r.height === 0) {
+    // src가 없는 placeholder <img>는 CSS(.cover img:not([src]){display:none})로 상자가 없다
+    // → 감싸는 표지 상자의 위치로 화면 근접을 판단한다
+    const box = img.closest('.cover, .art, .mini-art');
+    if (box && box.getClientRects().length) r = box.getBoundingClientRect();
+    else return true;   // 숨겨진 화면(플레이어·다른 탭)은 필요할 때 쓰이므로 바로 받는다
+    if (r.width === 0 && r.height === 0) return true;
+  }
   const vh = window.innerHeight || document.documentElement.clientHeight || 800;
   return r.bottom > -500 && r.top < vh + 500;
 }
@@ -418,6 +475,18 @@ function queueCoverLoad(img) {
   if (!img || img.dataset.coverLoading === '1' || img.dataset.coverWaiting === '1') return;
   if (isCoverNearViewport(img)) { img.dataset.coverLoading = '1'; loadCoverForImg(img); }
   else { img.dataset.coverWaiting = '1'; bindCoverScroll(); }
+}
+
+/** 커버플로우를 넘겨 가운데·양옆이 바뀌면 그 카드의 커버를 바로 불러온다 */
+function queueNearFlowCovers() {
+  $$('.flow-card.on img[data-cover], .flow-card.side img[data-cover]').forEach((img) => {
+    const kind = img.dataset.cover;
+    if (kind !== 'oauth' && kind !== 'apic') return;
+    if (img.getAttribute('src') || img.dataset.coverLoading === '1' || img.dataset.coverFailed === '1') return;
+    delete img.dataset.coverWaiting;
+    img.dataset.coverLoading = '1';
+    loadCoverForImg(img);
+  });
 }
 
 function markCoverBroken(img) {
@@ -453,7 +522,7 @@ function fetchCoverBlob(sourceId, fileId, key) {
   if (coverPending.has(key)) return coverPending.get(key);
   const source = realStore.source(sourceId);
   if (!source) return Promise.resolve(null);
-  const p = (async () => {
+  const p = withCoverSlot(async () => {
     try {
       const blob = await drive.fetchImageBlob(source, fileId);
       if (!blob || !blob.size) throw new Error('empty cover');
@@ -468,12 +537,114 @@ function fetchCoverBlob(sourceId, fileId, key) {
     } finally {
       coverPending.delete(key);
     }
-  })();
+  });
   coverPending.set(key, p);
   return p;
 }
 
+/* ---------- v2.3: MP3 내장 ID3v2 APIC 커버 ---------- */
+
+/** 작품 하나의 APIC 커버 URL을 확보한다 — 메모리 → IndexedDB coverCache → Range 요청 순서 */
+function ensureApicCover(work) {
+  const id = work?.id;
+  if (!id || !apicEligible(work)) return Promise.resolve(null);
+  if (apicUrls.has(id)) return Promise.resolve(apicUrls.get(id));
+  if (apicNone.has(id) || apicFailed.has(id)) return Promise.resolve(null);
+  if (apicPending.has(id)) return apicPending.get(id);
+  const track = work.tracks[0];
+  const source = realStore.source(work.sourceId);
+  const p = withCoverSlot(async () => {
+    try {
+      // ① IndexedDB 영구 캐시 (다음 방문엔 네트워크 0회)
+      const cached = await Cache.coverGet(id);
+      if (cached && cached.trackId === track.id) {
+        if (cached.status === 'ok' && cached.blob && cached.blob.size) {
+          const url = URL.createObjectURL(cached.blob);
+          apicUrls.set(id, url);
+          return url;
+        }
+        if (cached.status === 'none') { apicNone.add(id); return null; }
+      }
+      if (!source) { apicFailed.add(id); return null; }
+      // ② 첫 트랙에서 ID3v2 APIC 추출 (Range 요청만)
+      const result = await extractApicCover(source, track);
+      if (!result) {
+        apicNone.add(id);
+        await Cache.coverPut({ id, sourceId: work.sourceId, trackId: track.id, status: 'none', cachedAt: Date.now() });
+        return null;
+      }
+      const blob = new Blob([result.data], { type: result.mime });
+      await Cache.coverPut({ id, sourceId: work.sourceId, trackId: track.id, status: 'ok', mime: result.mime, blob, cachedAt: Date.now() });
+      const url = URL.createObjectURL(blob);
+      apicUrls.set(id, url);
+      apicFailed.delete(id);
+      return url;
+    } catch (e) {
+      apicFailed.add(id);
+      if (e instanceof NeedsAuth) console.warn('apic cover needs auth', work.sourceId);
+      return null;
+    } finally {
+      apicPending.delete(id);
+    }
+  });
+  apicPending.set(id, p);
+  return p;
+}
+
+/**
+ * 첫 트랙에서 ID3v2 APIC 이미지를 꺼낸다.
+ *   1) Range: bytes=0-131071 → ID3v2 헤더의 tagSize 확인
+ *   2) 태그가 128KB보다 크면 태그 끝(최대 4MB)까지만 추가 Range 요청
+ *   (파일 전체 50~150MB는 절대 받지 않는다)
+ */
+async function extractApicCover(source, track) {
+  const first = await drive.fetchMediaRange(source, track.id, 0, ID3_RANGE_BYTES - 1);
+  const head = parseId3Header(first);
+  if (!head) return null;
+  let bytes = first;
+  if (first.length < head.needed) {
+    const limit = Math.min(head.needed, ID3_MAX_TAG_BYTES);
+    if (limit > first.length) bytes = await drive.fetchMediaRange(source, track.id, 0, limit - 1);
+  }
+  const parsed = parseId3Cover(bytes);
+  return parsed.cover ? { mime: parsed.cover.mime, data: parsed.cover.data } : null;
+}
+
+/** APIC 커버가 준비되면 같은 작품의 모든 자리(보관함·플레이어·미니)에 바로 반영 */
+function applyApicCover(workId, url) {
+  $$('img[data-cover="apic"]').forEach((img) => {
+    if (img.dataset.apicWork !== workId) return;
+    img.hidden = false;
+    img.src = url;
+    delete img.dataset.coverLoading;
+    delete img.dataset.coverWaiting;
+    delete img.dataset.coverFailed;
+    const box = img.closest('.cover, .art, .mini-art');
+    if (box) box.classList.remove('cover-broken');
+  });
+  const cur = player?.current?.work;
+  if (cur && cur.id === workId) {
+    updatePlayerUI();
+    updateMini();
+    updateMediaSession();
+  }
+}
+
 function loadCoverForImg(img) {
+  const kind = img.dataset.cover;
+  if (kind === 'apic') {
+    const workId = img.dataset.apicWork;
+    const work = realStore.work(workId);
+    if (!work) { markCoverBroken(img); return; }
+    ensureApicCover(work).then((url) => {
+      if (!url) {
+        if (img.isConnected) { img.hidden = true; delete img.dataset.coverLoading; img.dataset.coverFailed = '1'; }
+        return;
+      }
+      applyApicCover(workId, url);
+    });
+    return;
+  }
   const key = img.dataset.coverKey;
   const sourceId = img.dataset.coverSource;
   const fileId = img.dataset.coverId;
@@ -495,9 +666,13 @@ function loadCoverForImg(img) {
 }
 
 function clearCoverFailures(sourceId = '') {
-  if (!sourceId) { coverFailed.clear(); coverThumbFailed.clear(); return; }
+  if (!sourceId) { coverFailed.clear(); coverThumbFailed.clear(); apicFailed.clear(); return; }
   for (const k of [...coverFailed]) if (k.startsWith(sourceId + ':')) coverFailed.delete(k);
   for (const k of [...coverPending]) if (k.startsWith(sourceId + ':')) coverPending.delete(k);
+  for (const id of [...apicFailed]) {
+    const w = realStore.work(id);
+    if (!w || w.sourceId === sourceId) apicFailed.delete(id);
+  }
   coverThumbFailed.clear();
 }
 
@@ -506,6 +681,16 @@ function dropCoverCache(sourceId = '') {
     if (sourceId && !k.startsWith(sourceId + ':')) continue;
     try { URL.revokeObjectURL(url); } catch {}
     coverBlobs.delete(k);
+  }
+  for (const [id, url] of [...apicUrls]) {
+    const w = realStore.work(id);
+    if (sourceId && (!w || w.sourceId !== sourceId)) continue;
+    try { URL.revokeObjectURL(url); } catch {}
+    apicUrls.delete(id);
+  }
+  for (const id of [...apicNone]) {
+    const w = realStore.work(id);
+    if (!sourceId || !w || w.sourceId === sourceId) apicNone.delete(id);
   }
   clearCoverFailures(sourceId);
 }
@@ -603,7 +788,7 @@ function renderLibrary() {
   wireImgFallbacks(el);
   if (mode === 'flow') {
     const stage = $('#flowStage');
-    if (stage) { layoutFlow(); paintFlowCap(); bindFlowDrag(stage); }
+    if (stage) { layoutFlow(); paintFlowCap(); bindFlowDrag(stage); queueNearFlowCovers(); }
   }
 }
 
@@ -660,10 +845,15 @@ function paintFlowCap() {
   const work = flowItems[flowIndex];
   if (!work) return;
   const resume = findResume(work);
+  // v2.3: 작품이 10개를 넘으면 점이 화면 끝까지 늘어서지 않도록 '1 / 30' 알약 숫자로 보여준다
+  const n = flowItems.length;
+  const indicator = n > 10
+    ? `<div class="flow-count" aria-label="작품 ${flowIndex + 1} / ${n}"><b>${flowIndex + 1}</b><span>/ ${n}</span></div>`
+    : `<div class="flow-dots" aria-hidden="true">${flowItems.map((_, i) => `<i class="${i === flowIndex ? 'on' : ''}"></i>`).join('')}</div>`;
   cap.innerHTML = `
     <h3>${esc(work.name)}</h3>
     <p>${esc(workMeta(work))}</p>
-    <div class="flow-dots" aria-hidden="true">${flowItems.map((_, i) => `<i class="${i === flowIndex ? 'on' : ''}"></i>`).join('')}</div>
+    ${indicator}
     <div class="flow-acts">
       <button class="btn primary" type="button" data-act="flow-play">${icon('play')}${resume ? '이어 듣기' : '재생'}</button>
       <button class="btn glass" type="button" data-act="flow-open">트랙 보기</button>
@@ -675,6 +865,7 @@ function setFlow(i) {
   flowIndex = (i + flowItems.length) % flowItems.length;
   layoutFlow();
   paintFlowCap();
+  queueNearFlowCovers();
 }
 
 const FLOW_TAP_SLOP = 10;      // 이보다 적게 움직이면 '짧은 탭'
@@ -1114,7 +1305,7 @@ function updatePlayerUI() {
   art.style.setProperty('--c2', c2);
   const hidden = !!settings().artHidden;
   $('#artWrap').classList.toggle('off', hidden);
-  const artKey = `${work.id}|${work.coverId || ''}|${hidden ? 'h' : 'a'}|${coverBlobs.get(coverKey(work)) ? 'b' : 'n'}`;
+  const artKey = `${work.id}|${work.coverId || ''}|${hidden ? 'h' : 'a'}|${coverBlobs.get(coverKey(work)) ? 'b' : 'n'}|${apicUrls.get(work.id) ? 'p' : (apicNone.has(work.id) || apicFailed.has(work.id) ? 'x' : 'n')}`;
   if (art.dataset.artKey !== artKey) {
     art.dataset.artKey = artKey;
     art.classList.remove('cover-broken');
@@ -1385,7 +1576,7 @@ function updateMini() {
   artEl.style.setProperty('--c1', c1);
   artEl.style.setProperty('--c2', c2);
   const hidden = !!settings().artHidden;
-  const miniKey = `${item.work.id}|${item.work.coverId || ''}|${hidden ? 'h' : 'a'}|${coverBlobs.get(coverKey(item.work)) ? 'b' : 'n'}`;
+  const miniKey = `${item.work.id}|${item.work.coverId || ''}|${hidden ? 'h' : 'a'}|${coverBlobs.get(coverKey(item.work)) ? 'b' : 'n'}|${apicUrls.get(item.work.id) ? 'p' : (apicNone.has(item.work.id) || apicFailed.has(item.work.id) ? 'x' : 'n')}`;
   if (artEl.dataset.artKey !== miniKey) {
     artEl.dataset.artKey = miniKey;
     artEl.classList.remove('cover-broken');
@@ -2251,6 +2442,7 @@ async function resetAll() {
   realStore.reset();
   closeSheet();
   dropCoverCache();
+  Cache.coverClear();
   sampleMode = false; store = realStore; flowIndex = 0; bmSeeded = false; bmOpen.clear();
   if (player) player.clearQueue();
   applyTheme();
@@ -2539,5 +2731,15 @@ window.DRAMA = {
   playWork, playTrackOnly, playSavedSegment, quickSaveSegment, setFlow,
   get view() { return view; },
   get flowIndex() { return flowIndex; },
+  ID3: { parseId3Header, parseId3Cover, ID3_RANGE_BYTES, ID3_MAX_TAG_BYTES },
+  get apicState() {
+    return {
+      urls: Array.from(apicUrls.keys()),
+      none: Array.from(apicNone),
+      failed: Array.from(apicFailed),
+      pending: Array.from(apicPending.keys()),
+      running: coverRunning,
+    };
+  },
   BASE, DEFAULT_CLIENT_ID,
 };

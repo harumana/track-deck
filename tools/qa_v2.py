@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TRACK DECK v2.2 QA — Playwright로 모바일(390×844, 라이트/다크)·데스크톱(1440×900)을 검증한다.
+"""TRACK DECK v2.3 QA — Playwright로 모바일(390×844, 라이트/다크)·데스크톱(1440×900)을 검증한다.
 
   python3 tools/qa_v2.py                # 기본: ../../downloads/track_deck_v2 에 캡처 저장
   DRAMA_QA_OUT=/path python3 tools/qa_v2.py
@@ -205,7 +205,7 @@ def main():
         check("onboard_shown_when_empty", pg.locator(".onboard").count() == 1)
         brand = pg.evaluate("({title: document.title, brand: document.querySelector('.brand')?.textContent?.trim() || '', onboard: document.querySelector('.onboard h2')?.textContent?.trim() || '', version: window.DRAMA.version})")
         check("brand_track_deck", brand["title"] == "TRACK DECK" and brand["brand"] == "TRACK DECK" and "TRACK DECK" in brand["onboard"], brand)
-        check("app_version_2_2_0", brand["version"] == "2.2.0", brand["version"])
+        check("app_version_2_3_0", brand["version"] == "2.3.0", brand["version"])
         report["shots"].append(shot(pg, "_debug_onboard.png"))
         # 온보딩: '01. 드씨 연결' → 연결 시트에 이름이 미리 채워진다 · 닫기
         pg.locator('[data-act="connect-jjoo"]').click()

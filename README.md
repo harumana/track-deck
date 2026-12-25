@@ -1,4 +1,4 @@
-# TRACK DECK v2.2 (트랙덱)
+# TRACK DECK v2.3 (트랙덱)
 
 구글 드라이브에 모아 둔 **오디오 드라마**를 이어 듣고, 좋아하는 대사를 구간으로 저장하고, A↔B로 무한 반복하는 개인 보관함 PWA.
 구 **DRAMA BOX**가 이름과 주소를 바꿔 **TRACK DECK**(저장소 `harumana/track-deck`)으로 옮겨 왔어요.
@@ -6,6 +6,20 @@
 - 앱: <https://harumana.github.io/track-deck/>
 - 설치: 아이폰 사파리에서 열고 **공유 → 홈 화면에 추가** (전체 화면 앱으로 실행돼요)
 - `01. 드씨`를 바로 붙이는 링크: `https://harumana.github.io/track-deck/?add=1P8jq23zjB5MFowoIGvVTeuDaoeZ99Mif&name=01.%20%EB%93%9C%EC%94%A8`
+
+## v2.3에서 달라진 것 — MP3 내장 앨범 커버 자동 추출
+
+- **MP3 안에 박힌 앨범 아트를 자동으로 꺼내요**: 작품 폴더에 별도 표지 파일(`.jpg`/`.png`)이 없으면 첫 트랙 MP3의 **ID3v2 `APIC`(v2.2 `PIC`) 앨범 아트**를 읽어 표지로 써요.
+  - 순서: ① 폴더의 별도 표지(coverId/coverThumb) → ② 없으면 첫 트랙의 내장 커버
+  - `Range: bytes=0-131071`(128KB)로 ID3v2 헤더의 `tagSize`를 먼저 보고, 태그가 더 크면 태그 끝(최대 4MB)까지만 추가 요청 — 50~150MB 파일 전체를 받지 않아요
+  - ID3v2.2(`PIC`) · v2.3(`APIC`, big-endian 크기) · v2.4(`APIC`, synchsafe 크기) 파서를 순수 JS(`js/id3.js`)로 구현, `image/png`·`image/jpeg`를 구분
+  - 결과는 **IndexedDB `coverCache`**에 영구 캐시(다음 방문엔 네트워크 0회). APIC가 없는 작품은 `none`도 캐시해 매번 재요청하지 않아요
+  - 커버가 꺼내지면 보관함(커버플로우·목록·표지벽)·작품 상세·플레이어 큰 아트·미니 플레이어·잠금화면(MediaSession)까지 자동 반영
+  - 커버 요청(별도 이미지·APIC)은 동시에 최대 3개, 화면에 보이는 카드·줄부터 먼저 불러와요
+  - 기존 IndexedDB(`drama-box`)는 버전 1 → 2로 올라가며 `playCache`는 그대로 유지돼요
+- **커버플로우 인디케이터**: 작품이 10개를 넘으면 점이 화면 끝까지 늘어서지 않고 **`1 / 30` 알약 숫자**로 표시해요 (10개 이하는 기존 점 유지)
+- **하단 탭바 여백**: `scroll-padding-bottom`·하단 안전 여백을 보강해 인앱 브라우저의 하단 툴바가 있어도 `모든 작품` 제목과 목록이 도크에 가리지 않게 했어요
+- `sw.js` `2.3.0` — 캐시 이름 `track-deck-v2.3.0`, 정적 자산 쿼리 `?v=2.3.0`
 
 ## v2.2에서 달라진 것 — TRACK DECK 리브랜딩
 
@@ -88,7 +102,7 @@ UI/UX를 바닥부터 다시 설계했습니다 — **Apple Liquid Glass · 아�
 - 폴더 ID, API 키, 구글 액세스 토큰, 북마크와 재생 기록은 **이 기기의 localStorage에만** 저장됩니다. 서버가 없습니다.
 - 구글 드라이브는 **읽기 전용**(`drive.readonly`) 권한만 요청합니다.
 - 저장소에는 어떤 폴더 ID·키도 들어 있지 않습니다. 백업 JSON에도 토큰·API 키는 담기지 않습니다.
-- 오프라인 캐시(IndexedDB `playCache`)도 이 기기에만 있습니다.
+- 오프라인 캐시(IndexedDB `playCache`)와 추출한 내장 커버(`coverCache`)도 이 기기에만 있습니다.
 - 재생은 Service Worker가 `/_drive/<source>/<file>` 요청에 토큰을 붙여 Range를 그대로 중계합니다. 이 방식이 막히면 파일을 내려받아 재생하는 폴백이 동작합니다.
 
 ## 구조
@@ -100,12 +114,16 @@ js/app.js             탭·커버플로우·작품 상세·플레이어 UI·빠�
 js/player.js          재생 엔진(대기열·배속·A-B·수면 타이머·MediaSession·위치 저장)
 js/drive.js           Google Drive(다중 계정 토큰·공개 폴더 키·SW 스트림 프록시)
 js/store.js           localStorage 저장소(스키마 검증·__proto__ 차단·백업 export/import)
-js/cache.js           IndexedDB playCache(재생 자동 캐시·용량 초과 시 오래된 것 정리)
+js/cache.js           IndexedDB playCache(재생 자동 캐시) · coverCache(MP3 내장 커버 영구 캐시)
+js/id3.js             ID3v2.2/2.3/2.4 APIC·PIC 앨범 아트 파서(순수 JS)
 js/sample.js          샘플 미리보기 데이터(작품 6 · 구간 5 · 즉석 WAV)
 js/ui.js              safeUrl/safeImgUrl · Sonner 스타일 토스트 · 시트
 js/theme-boot.js      첫 페인트 전 테마 적용
 sw.js                 껍데기 캐시 + 드라이브 스트리밍 프록시
 tools/qa_v2.py        Playwright QA(모바일 라이트/다크 · 데스크톱 · 보안 · 인터랙션 60항목)
+tools/qa_v21.py       Playwright QA(커버플로우 스와이프 · OAuth 표지 로딩)
+tools/qa_v23.py       Playwright QA(MP3 내장 APIC 커버 추출 · Range · IndexedDB 캐시 · 1/30 인디케이터 · 하단 여백)
+tools/test_id3.mjs    ID3v2 APIC 파서 단위 테스트(node tools/test_id3.mjs)
 tools/jscheck.py      JS 괄호·리터럴 검사(노드 없는 환경용)
 tools/check_drive_params.py  supportsAllDrives 파라미터 검사
 ```
@@ -115,7 +133,10 @@ tools/check_drive_params.py  supportsAllDrives 파라미터 검사
 ```bash
 python3 tools/jscheck.py
 python3 tools/check_drive_params.py
-python3 tools/qa_v2.py          # 캡처: ../../downloads/track_deck_v2, 결과: qa_report.json
+node tools/test_id3.mjs         # ID3v2 APIC 파서 단위 테스트
+python3 tools/qa_v2.py          # 모바일 라이트/다크 · 데스크톱
+python3 tools/qa_v21.py         # 커버플로우 스와이프 · OAuth 표지
+python3 tools/qa_v23.py         # 내장 APIC 커버 · Range · 캐시 · 인디케이터 · 하단 여백
 ```
 
 ## 직접 호스팅하기

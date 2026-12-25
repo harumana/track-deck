@@ -1,5 +1,5 @@
 /* =========================================================
-   TRACK DECK v2.2 — Apple Liquid Glass · 클린 여백 · 단색 선 아이콘
+   TRACK DECK v2.3 — Apple Liquid Glass · 클린 여백 · 단색 선 아이콘
    ========================================================= */
 
 :root {
@@ -62,7 +62,12 @@
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 [hidden] { display: none !important; }
-html { background: var(--bg); overflow-x: hidden; }
+html {
+  background: var(--bg); overflow-x: hidden;
+  /* v2.3: 포커스·앵커로 스크롤할 때도 하단 플로팅 탭바(도크+미니 플레이어)에 내용이 가리지 않게 */
+  scroll-padding-top: 12px;
+  scroll-padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 196px);
+}
 body {
   margin: 0;
   min-height: 100dvh;
@@ -109,7 +114,8 @@ img { max-width: 100%; }
   width: 100%;
   max-width: 560px;
   margin: 0 auto;
-  padding-bottom: calc(env(safe-area-inset-bottom) + 196px);
+  /* 하단 도크(66+10) + 미니 플레이어(64+10) + 여유 — 인앱 브라우저 하단 툴바 틈도 넉넉히 남긴다 */
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 224px);
   position: relative;
 }
 
@@ -140,13 +146,15 @@ img { max-width: 100%; }
 .big-title { font-size: 33px; font-weight: 800; letter-spacing: -.035em; line-height: 1.14; margin-top: 6px; }
 .top-sub { font-size: 13px; color: var(--muted); margin-top: 4px; min-height: 19px; }
 
-.view { padding: 0 18px; }
+.view { padding: 0 18px 6px; }
 
 /* ---------- 공통 ---------- */
 .sec-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin: 22px 2px 10px; }
 .sec-head h2 { font-size: 18px; font-weight: 780; letter-spacing: -.025em; }
 .sec-head .count { font-size: 12px; font-weight: 600; color: var(--muted); }
 .sec-head .link { font-size: 12px; font-weight: 650; color: var(--accent); }
+/* 커버플로우 바로 뒤 '모든 작품' 제목은 도크와 붙지 않게 살짝 더 띄운다 */
+#view-library .flow + .sec-head { margin-top: 30px; }
 
 .cover {
   position: relative; display: inline-flex; align-items: center; justify-content: center; overflow: hidden;
@@ -293,6 +301,15 @@ img { max-width: 100%; }
 .flow-dots { display: flex; justify-content: center; align-items: center; gap: 5px; margin-top: 10px; height: 8px; }
 .flow-dots i { width: 6px; height: 6px; border-radius: 3px; background: var(--line-strong); transition: all .3s var(--ease); }
 .flow-dots i.on { width: 18px; background: var(--accent); }
+/* v2.3: 작품 10개 초과 시 점 대신 '1 / 30' 알약 숫자 */
+.flow-count {
+  display: inline-flex; align-items: baseline; justify-content: center; gap: 4px;
+  margin-top: 10px; height: 26px; padding: 0 12px;
+  border-radius: 999px; background: var(--glass); border: 1px solid var(--glass-border);
+  backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); box-shadow: var(--shadow-sm);
+  font-size: 12px; font-weight: 650; color: var(--muted); font-variant-numeric: tabular-nums; line-height: 24px;
+}
+.flow-count b { color: var(--accent); font-weight: 780; font-size: 13px; }
 .flow-acts { display: flex; justify-content: center; gap: 10px; margin-top: 14px; }
 .flow-acts .btn { height: 44px; padding: 0 22px; border-radius: 22px; font-size: 14px; }
 
@@ -732,7 +749,8 @@ textarea.input { min-height: 92px; resize: vertical; line-height: 1.5; }
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
 @media (min-width: 720px) {
-  .app { padding-bottom: 210px; }
+  .app { padding-bottom: 236px; }
+  html { scroll-padding-bottom: 208px; }
   .flow-stage { height: 320px; }
   .flow-card { width: 224px; height: 224px; margin: -112px 0 0 -112px; }
   .flow-card .cover .initial { font-size: 70px; }

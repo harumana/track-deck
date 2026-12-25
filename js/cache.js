@@ -7,8 +7,10 @@
 
 // IndexedDB 이름은 이전 이름(DRAMA BOX) 때 그대로 유지 — 이미 받아 둔 재생 캐시를 버리지 않는다
 const DB_NAME = 'drama-box';
-const DB_VER = 1;
+// v2.3: coverCache(MP3 내장 APIC 커버) 스토어 추가 — 기존 playCache는 그대로 남는다(버전 1 → 2 업그레이드)
+const DB_VER = 2;
 const STORE = 'playCache';
+const COVER_STORE = 'coverCache';
 
 let dbPromise = null;
 
@@ -20,6 +22,7 @@ function openDb() {
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE, { keyPath: 'id' });
+      if (!db.objectStoreNames.contains(COVER_STORE)) db.createObjectStore(COVER_STORE, { keyPath: 'id' });
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error || new Error('IndexedDB를 열지 못했어요.'));
@@ -28,7 +31,7 @@ function openDb() {
   return dbPromise;
 }
 
-function tx(db, mode) { return db.transaction(STORE, mode).objectStore(STORE); }
+function tx(db, mode, store = STORE) { return db.transaction(store, mode).objectStore(store); }
 
 function wrap(request) {
   return new Promise((resolve, reject) => {
@@ -121,6 +124,65 @@ export async function cacheClear() {
     await wrap(tx(db, 'readwrite').clear());
     return true;
   } catch { return false; }
+}
+
+/* ---------- v2.3: MP3 내장 커버 캐시 (coverCache) ----------
+   레코드: { id: workId, sourceId, trackId, status: 'ok' | 'none', mime, blob, size, cachedAt }
+   · status 'ok'  → blob(이미지) 영구 캐시 (다음 방문엔 네트워크 0회)
+   · status 'none' → 첫 트랙에 APIC가 없다는 결과도 캐시해 매번 재요청하지 않는다
+   · trackId가 바뀌면(작품을 새로 읽어 첫 트랙이 달라지면) 오래된 레코드로 보고 무시한다 */
+
+export async function coverGet(id) {
+  if (!id) return null;
+  try {
+    const db = await openDb();
+    const rec = await wrap(tx(db, 'readonly', COVER_STORE).get(id));
+    return rec || null;
+  } catch { return null; }
+}
+
+export async function coverPut(rec) {
+  if (!rec || !rec.id) return false;
+  try {
+    const db = await openDb();
+    const row = {
+      id: rec.id,
+      sourceId: rec.sourceId || '',
+      trackId: rec.trackId || '',
+      status: rec.status === 'ok' ? 'ok' : 'none',
+      mime: rec.mime || '',
+      blob: rec.status === 'ok' ? (rec.blob || null) : null,
+      size: rec.status === 'ok' && rec.blob ? rec.blob.size : 0,
+      cachedAt: rec.cachedAt || Date.now(),
+    };
+    await wrap(tx(db, 'readwrite', COVER_STORE).put(row));
+    return true;
+  } catch { return false; }
+}
+
+export async function coverDel(id) {
+  try {
+    const db = await openDb();
+    await wrap(tx(db, 'readwrite', COVER_STORE).delete(id));
+  } catch {}
+}
+
+export async function coverClear() {
+  try {
+    const db = await openDb();
+    await wrap(tx(db, 'readwrite', COVER_STORE).clear());
+    return true;
+  } catch { return false; }
+}
+
+export async function coverStats() {
+  try {
+    const db = await openDb();
+    const list = await wrap(tx(db, 'readonly', COVER_STORE).getAll());
+    let bytes = 0;
+    for (const r of list || []) bytes += Number(r?.size) || r?.blob?.size || 0;
+    return { count: (list || []).length, bytes };
+  } catch { return { count: 0, bytes: 0 }; }
 }
 
 /** 드라이브 주소에서 파일 전체를 받아 캐시에 넣는다 (백그라운드용) */
